@@ -1088,6 +1088,444 @@ This change reintroduces the sender change withdrawn with `197b1f2`. The
 device comparison that the baseline-restoration record requires for a
 reintroduction is `not_run`; the Windows SOCKS pairs above do not replace it.
 
+
+## Uplink batching and segmentation offload candidates (2026-12-08)
+
+Base: `8807ced1ae0b` (parent of the first candidate). A source review found
+that every TUN pump and the packet mux moved uplink packets one select round
+at a time, while downlink was already batched; the user reports that Android
+TUN upload is clearly slower than on other platforms. The review also found
+that quiche's legacy Cubic/Reno recovery never paces and keeps a constant
+ten-packet `send_quantum`, and that no platform used UDP segmentation offload.
+Each candidate is a separate commit so it can be compared on its own:
+
+| Commit | Candidate |
+| --- | --- |
+| `99f6fa50` | macOS portable send queries the connected peer once per batch instead of once per datagram |
+| `9bd481c4` | Android pump reads already-queued TUN packets (16 packets / 64 KiB / 200 µs) into one owned, ordered send; shared `usque_transport::tun_pump` helpers and `TunPacketIo` batch send APIs |
+| `054e467e` | Packet mux routes already-queued TUN packets (one packet batch) behind one admission |
+| `b1aa57b8` | Packet mux does the same for SOCKS/HTTP userspace-stack packets |
+| `11b18805` | Windows ring pump and the shared Linux/macOS pump batch ready uploads; Linux/macOS downloads drain ready packets |
+| `248c2125` | Unpaced Cubic/Reno H3 rounds may fill the 64-datagram wire queue; BBRv2/BBRv3 keep their pacing quantum |
+| `515b5d5d` | Linux/Android H3 sends equal-size runs with `UDP_SEGMENT` |
+| `7dad22eb` | Windows H3 sends equal-size runs with `WSASendMsg` and `UDP_SEND_MSG_SIZE` |
+
+### Behaviour retained and changed
+
+- Packets keep device order. Admission remains per packet through the same
+  validated, cancellable tracked queues; queue wait timing and drop counters
+  are unchanged (no try-send that would count a full queue as a drop).
+- Each direction still holds one waiting unit, so a blocked upload cannot stop
+  downloads. The unit is now an upload batch of at most one ready budget, so a
+  TUN reattach or reconfiguration discards at most that batch instead of one
+  packet. TCP retransmission recovers these packets as before.
+- In the mux, a packet that needs a DIRECT decision ends the drain; later
+  packets stay queued until the router returns, so order across DIRECT fallback
+  and attachment cancellation is unchanged. Flow maintenance still pauses
+  while an admission is outstanding.
+- TUN read errors and EOF are not consumed by the ready-read loop; the
+  ordinary awaited read reports them with existing handling. An invalid Darwin
+  frame stays fatal and is never forwarded; Darwin `ENOBUFS` keeps its delayed
+  retry. Desktop pumps copy frames into exact-size packets because they do
+  not know the TUN MTU.
+- Cubic/Reno: quiche still applies the congestion window, flow control and
+  amplification limit to every packet, so the unpaced flight on the wire is
+  unchanged; only the number of actor rounds and UDP batches per flight drops.
+- Segmentation offload groups only consecutive datagrams to one destination
+  with exactly the same size (at most 64 segments and 65,000 bytes). A PMTU
+  probe has a unique size, so it is always an ordinary send and its
+  `EMSGSIZE` still identifies exactly that datagram. If the kernel refuses an
+  offloaded send before transmitting it, the tail is resent without offload:
+  `EINVAL`/`EMSGSIZE` (Linux) and `WSAEMSGSIZE` (Windows) affect only that send;
+  `EIO`/`EOPNOTSUPP`/`ENOPROTOOPT`/`ESOCKTNOSUPPORT` (Linux) and
+  `WSAEINVAL`/`WSAEOPNOTSUPP`/`WSAENOPROTOOPT` (Windows) disable offload for the
+  socket with one log line. The `udp_segmentation_offload` feature flag is the
+  build-time rollback. Receive coalescing (GRO/URO) is not enabled.
+- The workspace `windows-sys` dependency gains the `Win32_System_IO` feature,
+  which gates `WSASendMsg`; `Cargo.lock` is unchanged. Darwin utun framing in
+  `usque-platform` now also compiles on Linux so the shared pump tests cover it.
+- No protobuf field, diagnostics schema, GUI allowlist, vendored quiche/smoltcp
+  source, MTU, window, queue capacity or congestion algorithm changes.
+
+Regression tests were checked against the previous behaviour where possible:
+the mux drain tests fail with a one-packet batch, and the Cubic round test
+fails with the old quantum. GSO loopback tests verify boundaries, order and a
+single `sendmmsg` for 49 mixed datagrams, plus an `EINVAL` fallback forced with
+`SO_NO_CHECK`. The Windows offload test accepts either an offloaded or refused
+send but requires every datagram once, in order.
+
+### Validation
+
+Linux/WSL x86-64, pinned Rust 1.97.1:
+
+| Command | Result |
+| --- | --- |
+| `bash tool/dev.sh check rust` (`cargo fmt --all --check`, workspace Clippy and tests, `--locked`) | exit 0; 2,424 passed, 4 ignored, 0 failed (before the final test-helper `cfg` narrowing; `usque-transport` Clippy rerun afterwards, exit 0) |
+| `pwsh -NoProfile -File tool/build_android_rust.ps1 -AbiFilter arm64-v8a -CargoAction clippy` | exit 0 |
+| Temporary Linux compile of `macos_tun_io.rs` with a stub logger (scaffold removed) | 3 macOS pump tests passed |
+Windows x64 through the supported helper, from a temporary copy of the same
+source (user-authorized for this task; removed afterwards):
+
+| Command | Result |
+| --- | --- |
+| `& .\tool\build_windows_rust_release.ps1 -Variant x64-v2 -CargoAction clippy` | first run exit 1 (a Linux-only test helper unused on Windows); exit 0 after the fix in `7dad22eb` |
+| `& .\tool\build_windows_rust_release.ps1 -Variant x64-v2 -CargoAction test` | exit 0; 2,582 passed, 13 ignored, 0 failed |
+
+Whether the Windows loopback test exercised an offloaded send or the
+individual-send fallback was not recorded; both paths satisfy that test.
+
+`not_run`: macOS compilation and tests (no macOS toolchain on this host; CI
+builds the macOS packages); Android armv7/x86-64 Clippy (the helper's Clippy
+mode is arm64-only); Windows release compilation; Kotlin/Flutter checks
+(no Kotlin, Dart or protobuf change); every device, VPN/TUN lifecycle,
+isolated leak and controlled performance-lab test. No throughput, CPU or
+latency improvement is claimed from these checks.
+
+### Device comparison
+
+Compare each candidate with its predecessor on the same phone, network, node,
+account, endpoint, MTU, routing and protocol, alternating order, starting with
+three pairs and confirming with seven. Export diagnostics before disconnect
+and compare the deltas of `h3_batch_sizes`, `quantum_limited`,
+`datagram_queue_full`, `udp_would_block` and `send_syscalls`/`sent_datagrams`.
+Count a speedup only when the paired upload median improvement exceeds the
+observed variability; revert a candidate with a stable regression.
+
+### Deferred: receive coalescing (GRO/URO)
+
+Receive coalescing needs a different receive pool: today 192 slots of 2,049
+bytes cover active, candidate and retiring sockets. A coalesced read can return
+up to 64 KiB, which must be split by the reported segment size (`UDP_GRO` on
+Linux/Android, `UDP_COALESCED_INFO` on Windows) into per-datagram views for the
+H3 actor without exceeding today's total byte budget or losing per-datagram
+truncation accounting. Evaluate it only after the send-side candidates have
+device results.
+
+## Android uplink review and send-buffer candidate (2026-12-08)
+
+Base: `efc16989`, which contains the batching and offload candidates above.
+The user reports that HEAD on Android peaks at about 480 Mbps H3/Cubic upload
+on symmetric 2.5 Gbit/s Wi-Fi, against 346–380 Mbps earlier. That is still
+below the official WARP iOS client on the same Wi-Fi. These are single device
+observations, not a controlled comparison.
+
+### Local loopback measurements
+
+A temporary ignored test ran a quiche CONNECT-IP sink on its own thread. The
+client ran on a two-worker Tokio runtime with the feeder on the `block_on`
+thread, matching the Android pump. The socket protector refused every
+non-loopback target. Each run used an unprivileged user and network namespace
+(`unshare -rn`) with its own loopback; the host network was not changed and no
+WARP endpoint was contacted. The harness is not retained in the repository.
+Release build, i7-13620H, 1280-byte IPv4/UDP inner packets, Cubic, five
+measured seconds after one second of warm-up.
+
+| Client path | Sink replies | Client CPU µs/packet | Loopback Gbit/s |
+| --- | --- | ---: | ---: |
+| H3 send half, 64-packet batches | QUIC ACK per receive burst | 2.18–2.19 | 5.3 |
+| + supervisor | same | 3.07–3.09 | 4.9 |
+| + packet mux and TUN I/O, 16-packet batches | same | 4.16 | 5.0–5.1 |
+| H3 send half | ACK + 52-byte inner reply every 4 / 8 packets | 3.65 / 2.62 | sink-limited |
+| + supervisor | same | 3.68 / 3.76 | sink-limited |
+| + packet mux and TUN I/O | same | 4.56 / 4.57 | 4.7 |
+
+With a reply every two packets the sink used a whole core, so those runs only
+bound the sink. Two conclusions follow. First, handing packets from the pump to
+the mux, supervisor and H3 actor accounts for nearly half of the client's
+uplink CPU. Second, the desktop rate is about ten times the device rate, so CPU
+on a performance core is an unlikely cause of the 480 Mbps ceiling. Placement
+on efficiency cores was not measured. One raw-H3 harness run closed the tunnel
+during warm-up; eight reruns did not reproduce it.
+
+A netem delay on the namespace loopback did not exercise the send buffer.
+`udp_would_block` stayed zero at a 2 ms delay with the default and with 1–4 MiB
+requests, because netem orphans UDP buffers on enqueue. The loopback runs
+neither support nor refute the explanation below.
+
+### Findings
+
+1. **Send buffer (candidate).** H3/L4 sockets enlarged only `SO_RCVBUF`. The
+   2026-09-10 Android diagnostic reported a 229376-byte send buffer, which holds
+   about 130 KB of QUIC payload as separate datagrams or about 190 KB as
+   segmentation-offloaded sends. A UDP socket stays charged until the Wi-Fi
+   driver completes transmission, so upload is capped near buffer ÷ completion
+   latency. At about 3 ms completion latency this predicts the earlier ~350 Mbps
+   and the current ~480 Mbps. The ratio between the two matches the reduced
+   accounting overhead of offloaded sends. The fit is consistent but not proof.
+   It also matches the earlier report that all four congestion controllers gave
+   similar upload, that H2 upload (kernel TCP buffers) was higher, and that the
+   receive-buffer increase raised download. quic-go, used by mihomo, requests
+   7 MiB for both buffers. The candidate requests 2 MiB on Windows and Android
+   under the [socket-buffer policy](UDP_RECEIVE_BUFFER.md#send-buffer).
+2. **Handoff cost (measured above).** Each uplink packet crosses three channels
+   and four tasks; reducing hops is a larger, separate change.
+3. **Unpaced Cubic bursts (not measured).** Legacy Cubic/Reno never pace, and
+   since `248c2125` a round can send 64 datagrams (about 85 KB) at once. That
+   suits Wi-Fi aggregation, but can cost loss on policed paths; watch QUIC loss
+   in device diagnostics.
+4. **Thread placement (not measured).** The data plane runs on two unpinned
+   default-priority workers plus the pump thread.
+
+### Device check
+
+With HEAD, export diagnostics right after an upload test and compare the deltas
+of `transport_performance.h3.udp_would_block`, `udp_io.send_syscalls`,
+`udp_io.sent_datagrams` and QUIC lost packets, plus
+`udp_socket_receive.send_buffer_bytes`. A 229376-byte buffer with
+`udp_would_block` rising by thousands per test confirms the send-buffer limit.
+Then alternate HEAD and the candidate on the same network and node. The
+candidate should report a larger `send_buffer_bytes`: 4194304 when the kernel
+permits the full request, since Android reports the doubled value.
+`udp_would_block` should then stay near zero. Per-thread CPU during the test
+(`top -H`) shows whether a worker is saturated.
+
+### Validation
+
+Linux/WSL x86-64, pinned Rust 1.97.1, on the candidate source:
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --all-targets --locked` | exit 0; 2,461 passed, 4 ignored, 0 failed |
+| `pwsh -NoProfile -File tool/build_android_rust.ps1 -AbiFilter arm64-v8a -CargoAction clippy` | exit 0 |
+| `python3 tool/check_repository_policy.py` | exit 0 |
+| `git diff --check` | exit 0 |
+
+`not_run`: Windows Clippy, tests and release build (no Windows authorization
+for this task); macOS; Android armv7/x86-64 Clippy; Kotlin and Flutter checks
+(unchanged); every device, VPN/TUN, isolated lifecycle and performance-lab
+test. No throughput improvement is claimed for the candidate.
+
+## Android TUN ring overflow and staged uplink reads (2026-12-10)
+
+Base: `47085bff`. The user reports that the 2 MiB send-buffer candidate above
+left H3/Cubic upload at about 400 Mbps. More MASQUE connections clearly raised
+download but not upload, and an inner MTU of 1400 gave no visible gain. Whether
+that MTU reached the wire is unconfirmed: until PMTU discovery confirms a
+larger path, oversized inner packets receive ICMP Packet Too Big and the
+kernel caches the smaller path MTU. These device results do not support the
+send-buffer finding above or a per-connection H3 actor CPU limit.
+
+### End-to-end reproduction
+
+With the user's authorization, a temporary harness ran inside unprivileged
+user, network, PID and mount namespaces (`unshare -rn --pid --fork
+--kill-child --mount --mount-proc`). Its script refused to run in the host
+network namespace. Kernel TCP sockets sent through `tunC` to a loop that
+mirrors the Android pump, then through the packet mux, the supervisor, the H3
+actor, loopback UDP with netem delay and a quiche CONNECT-IP sink, into `tunS`
+in a child namespace with a kernel TCP receiver. A veth pair with the same
+netem delay gave a direct comparison. The client namespace's `tcp_wmem` was
+`262144 524288 1048576`, the AOSP Wi-Fi default; inner MTU 1280; Cubic; four
+flows; i7-13620H. Host link, address, route, rule, qdisc, sysctl,
+`resolv.conf` and `wg0` snapshots were identical before and after every run,
+and no process remained. The harness is not retained in the repository.
+
+| Path at 20 ms RTT | Goodput | Inner retransmissions | `tunC` TX dropped |
+| --- | ---: | ---: | ---: |
+| veth, `tcp_wmem` max 1 MiB | 1,643.8 Mbps | 0 | — |
+| veth, `tcp_wmem` max 4 MiB | 6,428.6 Mbps | 1 | — |
+| tunnel, previous pump, 1 MiB | 271.7 Mbps | 1,507 | 1,436 |
+| tunnel, previous pump, 4 MiB | 268.0 Mbps | 2,111 | 2,107 |
+| tunnel, previous pump, `txqueuelen` 5000 | 956.1 Mbps | 180 | 4 |
+
+The outer QUIC connection lost no packets, and the pump, workers and sink each
+used at most 0.2 cores. Inner retransmissions matched `tunC` drops in every
+run. A Linux/Android TUN device keeps at most its transmit queue length (500
+by default) of unread packets. `tun_net_xmit` orphans each packet, so TCP small
+queues never throttle the sender, and drops it when the ring is full. Inner
+ACKs reach the TUN in batches; each write runs the local stack's ACK
+processing synchronously and queues released segments at once. The previous
+pump did not read while it wrote ACKs or while one upload batch awaited
+admission. With the previous pump, the four-flow rate fell from 1,918.5 Mbps
+at about 0 ms RTT to 433.1, 284.7 (three-run median) and 203.2 Mbps at 10,
+20 and 40 ms. Applications cannot change the device's queue length on
+Android, so the pump must drain the ring itself.
+
+### Change
+
+- `usque_transport::tun_pump::TunReadStage` holds up to 2,048 packets or 4 MiB
+  that were read but not yet admitted. `fill_stage` performs at most 512 reads
+  per call, reads only when a full-size packet still fits, and leaves errors
+  and EOF to the awaited read.
+- The Android pump reads whenever the stage has room instead of waiting for
+  the pending upload batch. Admission takes the stage in device order, 64
+  packets per pending send.
+- After every successful TUN write, the pump immediately reads what is queued,
+  without consulting Tokio's cached readiness (`usque-android` `tun_reads`).
+  The released segments may not have reached the reactor yet. A WouldBlock on
+  this path never clears that readiness, so it cannot hide queued data.
+- An attachment change discards staged packets together with the pending
+  batch, as the pending batch was discarded before.
+
+| Pump logic in the harness, 20 ms RTT, 4 flows | Upload runs (Mbps) | Median |
+| --- | --- | ---: |
+| Previous | 266.3, 284.7, 285.6 | 284.7 |
+| Staged reads, as committed | 842.0, 911.9, 865.6 | 865.6 |
+
+Rejected variants: staging through readiness-gated reads only (median
+533.2 Mbps) and a dedicated reader thread, with or without a nonblocking
+forwarding queue (medians 351.1 and 335.8 Mbps). Download through the same
+harness was not lower with staged reads (83.2, 51.0 and 226.4 versus 46.9,
+45.7 and 64.0 Mbps). The harness sink is not optimized for download, so these
+download figures only show the absence of a regression.
+
+### Retained behavior and limits
+
+- IP packets are never split, merged or reordered; uploads keep device order.
+  Downloads keep their existing one-pending-packet write path and budgets.
+- Under sustained downstream backpressure, reads stop only when the stage is
+  full, which can add up to 2,048 packets of queueing before the device ring
+  drops. Memory stays bounded by the stage's packet and byte limits.
+- Device-ring drops are reduced in effect, not eliminated: the harness still
+  recorded 1,560–3,391 `tunC` drops per run with staged reads. Their burst
+  sources were not attributed.
+- Each successful TUN write now also attempts one nonblocking read; when
+  nothing is queued, that costs one extra system call.
+- Desktop pumps are unchanged. The Linux pump reads the same kind of device
+  and is a separate candidate.
+- The harness mirrors the Android pump in a test module; the committed
+  `android_runtime.rs` loop itself runs only on Android. Kernel 6.18 on the
+  workstation is not an Android GKI kernel, and no Wi-Fi path was involved.
+
+### Validation
+
+Linux/WSL x86-64, pinned Rust 1.97.1:
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --all-targets --locked` | exit 0; 2,495 passed, 4 ignored, 0 failed |
+| `pwsh -NoProfile -File tool/build_android_rust.ps1 -AbiFilter arm64-v8a -CargoAction clippy` | exit 0 |
+| `python3 tool/check_repository_policy.py` | exit 0 |
+| `git diff --check` | exit 0 |
+
+New tests cover stage order, packet and byte bounds for several MTUs, fill
+bounds, cancellation, deferred reads, clearing, and, on a packet-preserving
+socket pair, that an immediate read finds a packet the readiness-gated read
+cannot yet see, that an empty immediate read never hides a later packet from
+the awaited read, and that EOF is left to the awaited read.
+
+`not_run`: every device test, including the upload comparison and
+`adb shell ip -s link show tun0` drop counts before and after an upload;
+Android armv7/x86-64 Clippy; Kotlin and Flutter checks (no Kotlin, Dart or
+protobuf change); Windows and macOS checks (no desktop source change);
+isolated VPN lifecycle, leak and performance-lab tests. No device throughput
+improvement is claimed until the device comparison runs.
+
+## Linux TUN queue length and staged reads (2026-12-10)
+
+Base: `81bff9d7`. The Linux Agent created its TUN at the kernel's default
+transmit queue length of 500, and the shared desktop pump
+(`usque-engine` `unix_tun_pump`) had the read pattern that the Android
+section above replaced. A Linux TUN drops excess packets the same way as an
+Android one, so Linux desktop TUN mode was affected too.
+
+### Reproduction
+
+The harness from the Android section ran a verbatim copy of the Linux pump's
+loop, without Darwin framing, in the same private namespaces. It used 20 ms
+RTT, four Cubic flows, inner MTU 1280 and the namespace's default `tcp_wmem`
+maximum of 4 MiB. Host network snapshots were again identical before and after
+every run, and no process remained.
+
+| Pump, `tunC` queue length | Upload runs (Mbps) | Median | `tunC` TX dropped per run |
+| --- | --- | ---: | --- |
+| Previous, 500 | 261.0, 248.8, 250.4 | 250.4 | 752, 3,366, 385 |
+| Previous, 2,000 | 917.7, 749.6, 1,260.7 | 917.7 | 4,782, 2,450, 337 |
+| Previous, 4,096 | 1,217.0, 1,099.9, 1,407.3 | 1,217.0 | 1,497, 3,866, 2,505 |
+| Previous, 5,000 | 1,052.4, 1,777.5, 1,609.1 | 1,609.1 | 2,544, 2, 1 |
+| Staged reads, 500 | 804.8, 782.6, 1,129.7 | 804.8 | 2,700, 2,371, 378 |
+| Staged reads, 1,000 | 1,419.4, 1,366.2, 1,348.6 | 1,366.2 | 1,649, 2,264, 1,998 |
+| Staged reads, 2,000 | 960.5, 1,184.0, 1,137.5 | 1,137.5 | 70, 1,251, 2,981 |
+| Staged reads, 4,096 | 1,560.9, 1,884.8, 1,607.2 | 1,607.2 | 1, 3, 2 |
+
+Inner retransmissions again tracked the drops. Run-to-run variance is large
+while the device still drops. Both changes contribute: at 4,096 packets the
+previous pump still dropped thousands of packets per run, while the staged
+pump recorded at most three.
+
+### Change
+
+- The Agent sets the owned TUN's `IFLA_TXQLEN` to 4,096 with `RTM_NEWLINK`
+  right after creating the device. The tun driver resizes its packet ring on
+  this change. The setting is best-effort: if the kernel rejects it, the
+  session continues at the default and the Agent logs a warning. It belongs
+  to the owned interface and disappears with it, so recovery has nothing
+  extra to restore. The kernel may now hold up to 4,096 unread packets
+  instead of 500.
+- The desktop pump uses `TunReadStage` and `fill_stage` like the Android
+  pump. It reads whenever the stage has room, admits staged packets in device
+  order 64 at a time, and keeps a frame that fails to decode fatal.
+- On Linux, the pump reads queued frames right after each successful device
+  write. A Linux TUN write runs the local stack's processing synchronously,
+  so the frames it released are already queued. These reads bypass Tokio's
+  cached readiness; a WouldBlock on them never clears it.
+
+### macOS utun
+
+The macOS system TUN runs the same pump with Darwin framing, so the staged
+reads apply there too. The following is from Usque's Agent code and the XNU
+source on the apple-oss-distributions `main` branch: `bsd/net/if_utun.c`,
+`bsd/kern/kern_control.c`, `bsd/net/classq/classq_fq_codel.c`,
+`bsd/net/kpi_interface.c`, `bsd/net/dlil.c` and
+`bsd/netinet/tcp_output.c`. Nothing was run on macOS.
+
+- The Linux and Android failure does not apply. The Agent creates utun
+  without `UTUN_OPT_ENABLE_NETIF`, so utun uses its legacy interface path.
+  `utun_start` moves a packet from the interface send queue into the control
+  socket only while fewer than `utun_max_pending_packets` (default 1) wait
+  unread. Otherwise it disables interface output until a read re-enables it.
+  Packets wait in the interface's FQ-CoDel queue. There, a local TCP flow
+  whose queue delay stays high is paused by a flow advisory instead of losing
+  packets. Drops start only at the queue's 2,048-packet limit and are taken
+  from the head of the largest flow.
+- Interface input is asynchronous by default (`net_async`), so a utun write
+  returns before the local stack processes the packet. An immediate read after
+  each write would mostly cost one extra system call per downloaded packet.
+  The pump therefore keeps readiness-gated reads after writes on Darwin.
+- Unmeasured macOS candidate: with one pending packet, the kernel hands over
+  the next upload packet only after the pump reads the previous one and the
+  interface's starter thread runs again. The pump then usually finds the
+  device empty and waits for kqueue once per packet. The Agent could raise
+  `UTUN_OPT_MAX_PENDING_PACKETS` on its utun socket. The kernel does not check
+  space before moving a packet. A packet that does not fit the control
+  socket's receive buffer is dropped, and utun registers that buffer at
+  512 KiB. The pending count times the largest frame must therefore stay
+  within that buffer. This needs a measurement on a Mac first.
+
+### Validation
+
+Linux/WSL x86-64, pinned Rust 1.97.1:
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all --check` | exit 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | exit 0 |
+| `cargo test --workspace --all-targets --locked` | exit 0; 2,499 passed, 4 ignored, 0 failed |
+| `cargo build --release --locked -p usque-engine -p usque-agent -p usque-update` | exit 0 |
+| `python3 -m unittest discover -s tool -p "test_linux_package.py" -v` | exit 0; 21 tests |
+| `python3 tool/check_repository_policy.py` | exit 0 |
+| `git diff --check` | exit 0 |
+
+New tests check that the Agent's request changes only `IFLA_TXQLEN` on the
+owned interface index. They also check that the desktop pump keeps reading
+while an upload batch awaits admission, and that it reads a frame queued by a
+write without waiting for the reactor. A frame that fails to decode on that
+path stays fatal. The existing Darwin-framing pump tests run on Linux with
+socket pairs. In a private network namespace, the kernel acknowledged the
+same `RTM_NEWLINK` layout for a TUN and reported a queue length of 4,096. That
+check used a standalone script, not the Agent.
+
+`not_run`: the Linux Flutter release build and native runner fixtures (no
+Dart, runner or C++ change); a Linux TUN session through the Agent; macOS
+builds, tests and any utun measurement; Windows and Android checks (no source
+change on those platforms in this step); isolated VPN lifecycle, leak and
+performance-lab tests. No Linux desktop throughput gain is claimed outside the
+harness.
+
 ---
 
 WARP is a trademark and/or registered trademark of Cloudflare, Inc. in the United States and other jurisdictions.
