@@ -1,3 +1,4 @@
+В данном форке Persistent Mode
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/branding/usque-readme-banner-dark.png">
