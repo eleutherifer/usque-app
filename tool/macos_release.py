@@ -10,16 +10,21 @@ import sys
 import tempfile
 from pathlib import Path
 
+import macos_dmg
 from macos_package import (
     ARCHITECTURES,
     DMG_FORMAT,
+    IDENTIFIER,
     artifact_name,
     digest,
     inspect_bundle,
+    inspect_macho,
     macho_files,
     run,
     sign_app,
 )
+
+VOLUME_NAME = "Usque"
 
 
 def verify_signature(path: Path, fingerprint: str) -> None:
@@ -29,6 +34,25 @@ def verify_signature(path: Path, fingerprint: str) -> None:
         run(["codesign", "--display", f"--extract-certificates={prefix}", path])
         if digest(Path(directory) / "cert0") != fingerprint:
             raise ValueError(f"Incorrect macOS signing certificate on {path.name}")
+
+
+def sign_connector(
+    connector: Path, arch: str, output: Path, keychain: Path, identity: str, fingerprint: str
+) -> Path:
+    """Sign the Cloudflare Tunnel connector, a separate download the Engine starts itself."""
+    inspect_macho(connector, arch)
+    output.mkdir(parents=True, exist_ok=True)
+    signed = output / f"usque-connector-macos-{arch}"
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        candidate = Path(directory) / signed.name
+        shutil.copy2(connector, candidate)
+        command = ["codesign", "--force", "--sign", identity, "--timestamp=none"]
+        command += ["--keychain", keychain, "--options", "runtime"]
+        run([*command, "--identifier", IDENTIFIER + ".tunnel-host", candidate])
+        verify_signature(candidate, fingerprint)
+        inspect_macho(candidate, arch)
+        candidate.replace(signed)
+    return signed
 
 
 def check_source(app: Path, arch: str, tag: str, build_number: str) -> str:
@@ -63,6 +87,7 @@ def create_image(
 ) -> None:
     name = check_source(app, arch, tag, build_number)
     output.mkdir(parents=True, exist_ok=True)
+    macos_dmg.require_layout_libraries()
     with tempfile.TemporaryDirectory(dir=output) as directory:
         work = Path(directory)
         volume = work / "volume"
@@ -70,32 +95,17 @@ def create_image(
         bundled = volume / "Usque.app"
         shutil.copytree(app, bundled, symlinks=True)
         sign_app(bundled, identity, keychain)
-        check_source(bundled, arch, tag, build_number)
-        for path in [bundled, *macho_files(bundled)]:
-            verify_signature(path, fingerprint)
-        (volume / "Applications").symlink_to("/Applications")
-        (volume / "READ ME.txt").write_text(
-            "Usque for macOS. This package is project-signed and has no Apple "
-            "notarization ticket. Verify the DMG fingerprint and GitHub build provenance "
-            "using the release notes. System-wide TUN and system proxy are available "
-            "after installing the macOS background service in setup or Settings.\n",
-            encoding="utf-8",
-        )
+
+        def verify_bundle(candidate: Path) -> None:
+            check_source(candidate, arch, tag, build_number)
+            for path in [candidate, *macho_files(candidate)]:
+                verify_signature(path, fingerprint)
+
+        verify_bundle(bundled)
         image = work / name
-        run(
-            [
-                "hdiutil",
-                "create",
-                "-srcfolder",
-                volume,
-                "-volname",
-                "Usque",
-                "-format",
-                DMG_FORMAT,
-                "-fs",
-                "HFS+",
-                image,
-            ]
+        # The image check repeats the identity checks on the app copy it ships.
+        macos_dmg.create_disk_image(
+            volume, image, VOLUME_NAME, DMG_FORMAT, inspect_app=verify_bundle
         )
         run(["codesign", "--sign", identity, "--keychain", keychain, "--timestamp=none", image])
         run(["hdiutil", "verify", image])
@@ -106,6 +116,7 @@ def create_image(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path)
+    parser.add_argument("--connector", required=True, type=Path)
     parser.add_argument("--arch", required=True, choices=ARCHITECTURES)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--build-number", required=True)
@@ -115,6 +126,14 @@ if __name__ == "__main__":
     parser.add_argument("--fingerprint", required=True)
     args = parser.parse_args()
     try:
+        sign_connector(
+            args.connector,
+            args.arch,
+            args.output,
+            args.keychain,
+            args.identity,
+            args.fingerprint,
+        )
         create_image(
             args.app,
             args.arch,

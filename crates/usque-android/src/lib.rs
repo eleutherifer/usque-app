@@ -93,6 +93,76 @@ impl Default for JniCode {
     }
 }
 
+/// Runs Android's one-time library initialization in each process that loads
+/// the library. It touches no VM state and only installs the panic hook.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn JNI_OnLoad(
+    _vm: *mut jni::sys::JavaVM,
+    _reserved: *mut std::ffi::c_void,
+) -> jint {
+    install_panic_logging();
+    jni::sys::JNI_VERSION_1_6
+}
+
+/// Release libraries use panic = "abort". Android discards native standard
+/// error, and the system crash report keeps only the panic message. Log the
+/// sanitized source location so a crash report can be tied to code. The
+/// message is not repeated: it may embed error text and the crash report
+/// already contains it.
+#[cfg(target_os = "android")]
+fn install_panic_logging() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(location) = info.location() {
+                let thread = std::thread::current();
+                android_log::fatal(&panic_log_line(location, thread.name()));
+            }
+            previous(info);
+        }));
+    });
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn panic_log_line(location: &std::panic::Location<'_>, thread: Option<&str>) -> String {
+    format!(
+        "Rust panic at {}:{}:{} on thread {}",
+        usque_core::panic_location::source_label(location.file()),
+        location.line(),
+        location.column(),
+        usque_core::panic_location::thread_label(thread),
+    )
+}
+
+#[cfg(target_os = "android")]
+mod android_log {
+    use std::ffi::{CString, c_char, c_int};
+
+    const ANDROID_LOG_FATAL: c_int = 7;
+
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(priority: c_int, tag: *const c_char, text: *const c_char) -> c_int;
+    }
+
+    pub(super) fn fatal(text: &str) {
+        let Ok(text) = CString::new(text) else {
+            return;
+        };
+        // SAFETY: both pointers are NUL-terminated strings that outlive the
+        // call, and liblog copies the message before returning.
+        unsafe {
+            __android_log_write(ANDROID_LOG_FATAL, c"usque".as_ptr(), text.as_ptr());
+        }
+    }
+}
+
+/// Runs a JNI entry point. Ordinary JNI errors become Java exceptions with a
+/// default return value. jni's panic-to-exception conversion only applies to
+/// unwinding builds: release libraries use panic = "abort", so a Rust panic
+/// ends the process after the `JNI_OnLoad` panic hook logs its location.
 fn with_jni_env<'local, T, F>(environment: &mut EnvUnowned<'local>, operation: F) -> T
 where
     T: Default + 'local,
@@ -139,8 +209,10 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeCap
             "vpn_gate_tcp": engine_ready(),
             "vpn_gate_pool_favorites": engine_ready(),
             "vpn_gate_epoch_requests": engine_ready(),
+            "vpn_gate_country": engine_ready(),
             "chain_profile_import": engine_ready(),
             "warp_config_import": engine_ready(),
+            "p384_device_keys": engine_ready(),
             "chain_openvpn_udp": engine_ready(),
             "chain_wireguard": engine_ready() && cfg!(feature = "wireguard"),
             "chain_warp_wireguard": engine_ready() && cfg!(feature = "wireguard"),
@@ -155,6 +227,9 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeCap
             "automatic_endpoints": engine_ready(),
             "endpoint_presets": engine_ready(),
             "zero_trust_endpoint_editing": engine_ready(),
+            "zero_trust_private_network": engine_ready(),
+            "mesh_inbound": engine_ready(),
+            "exit_region": engine_ready(),
             "endpoint_subscriptions": engine_ready(),
             "endpoint_subscription_domain_endpoints": engine_ready(),
             "endpoint_subscription_probe": engine_ready(),
@@ -165,6 +240,7 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeCap
             "application_quic_blocking": engine_ready(),
             "network_quality": engine_ready() && usque_transport::PRODUCTION_NETWORK_FEATURES.network_quality_metrics,
             "encrypted_direct_dns": engine_ready() && usque_transport::ENCRYPTED_DIRECT_DNS_ENABLED,
+            "warp_ipv4_only": engine_ready(),
             "encrypted_warp_dns": engine_ready() && usque_transport::ENCRYPTED_DIRECT_DNS_ENABLED,
             "quic_migration": engine_ready() && usque_transport::PRODUCTION_NETWORK_FEATURES.quic_migration,
             "automatic_pmtu": engine_ready() && usque_transport::PRODUCTION_NETWORK_FEATURES.automatic_pmtu,
@@ -298,7 +374,7 @@ fn native_start<'local>(environment: &mut Env<'local>, request: NativeVpnStart<'
     };
     start_engine(
         tun_file_descriptor,
-        continuous_connection_requested(&profile_json),
+        StartMode::requested(&profile_json),
         profile,
         identity,
         geo_cache_dir,
@@ -306,7 +382,7 @@ fn native_start<'local>(environment: &mut Env<'local>, request: NativeVpnStart<'
             java_vm,
             service,
             policy: AndroidSocketRoutePolicy::Vpn,
-            network_generation: AtomicU64::new(network_generation),
+            network_generation: NetworkGeneration::new(network_generation),
             physical_watch: OnceLock::new(),
         }),
     )
@@ -402,7 +478,7 @@ fn native_start_proxy<'local>(
         AndroidSocketRoutePolicy::Proxy
     };
     start_proxy_engine(
-        continuous_connection_requested(&profile_json),
+        StartMode::requested(&profile_json),
         profile,
         identity,
         geo_cache_dir,
@@ -410,7 +486,7 @@ fn native_start_proxy<'local>(
             java_vm,
             service,
             policy,
-            network_generation: AtomicU64::new(network_generation),
+            network_generation: NetworkGeneration::new(network_generation),
             physical_watch: OnceLock::new(),
         }),
     )
@@ -655,19 +731,24 @@ fn native_snapshot(environment: &mut Env<'_>) -> jstring {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterConsumerWarp<
+pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterConsumerWarpV2<
     'local,
 >(
     mut environment: EnvUnowned<'local>,
     _class: JClass<'local>,
     locale: JString<'local>,
+    use_p384: jboolean,
 ) -> jbyteArray {
     with_jni_env(&mut environment, |environment| {
-        native_register_consumer_warp(environment, locale)
+        native_register_consumer_warp(environment, locale, use_p384 == JNI_TRUE)
     })
 }
 
-fn native_register_consumer_warp(environment: &mut Env<'_>, locale: JString<'_>) -> jbyteArray {
+fn native_register_consumer_warp(
+    environment: &mut Env<'_>,
+    locale: JString<'_>,
+    use_p384: bool,
+) -> jbyteArray {
     let locale = match locale.try_to_string(environment) {
         Ok(locale) => locale,
         Err(error) => {
@@ -675,7 +756,7 @@ fn native_register_consumer_warp(environment: &mut Env<'_>, locale: JString<'_>)
             return std::ptr::null_mut();
         }
     };
-    let secret = match register_consumer_warp(&locale) {
+    let secret = match register_consumer_warp(&locale, use_p384) {
         Ok(secret) => secret,
         Err(error) => {
             throw_io_error(environment, &error);
@@ -692,16 +773,22 @@ fn native_register_consumer_warp(environment: &mut Env<'_>, locale: JString<'_>)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterConsumerWarpWithLicense<
+pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterConsumerWarpWithLicenseV2<
     'local,
 >(
     mut environment: EnvUnowned<'local>,
     _class: JClass<'local>,
     locale: JString<'local>,
     license_key: JString<'local>,
+    use_p384: jboolean,
 ) -> jbyteArray {
     with_jni_env(&mut environment, |environment| {
-        native_register_consumer_warp_with_license(environment, locale, license_key)
+        native_register_consumer_warp_with_license(
+            environment,
+            locale,
+            license_key,
+            use_p384 == JNI_TRUE,
+        )
     })
 }
 
@@ -709,6 +796,7 @@ fn native_register_consumer_warp_with_license(
     environment: &mut Env<'_>,
     locale: JString<'_>,
     license_key: JString<'_>,
+    use_p384: bool,
 ) -> jbyteArray {
     let locale = match locale.try_to_string(environment) {
         Ok(locale) => locale,
@@ -724,7 +812,8 @@ fn native_register_consumer_warp_with_license(
             return std::ptr::null_mut();
         }
     };
-    let secret = match register_consumer_warp_with_license(&locale, license_key.as_str()) {
+    let secret = match register_consumer_warp_with_license(&locale, license_key.as_str(), use_p384)
+    {
         Ok(secret) => secret,
         Err(error) => {
             throw_io_error(environment, &error);
@@ -741,7 +830,7 @@ fn native_register_consumer_warp_with_license(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterZeroTrustWarp<
+pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeRegisterZeroTrustWarpV2<
     'local,
 >(
     mut environment: EnvUnowned<'local>,
@@ -749,9 +838,16 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeReg
     locale: JString<'local>,
     team: JString<'local>,
     callback_uri: JString<'local>,
+    use_p384: jboolean,
 ) -> jbyteArray {
     with_jni_env(&mut environment, |environment| {
-        native_register_zero_trust_warp(environment, locale, team, callback_uri)
+        native_register_zero_trust_warp(
+            environment,
+            locale,
+            team,
+            callback_uri,
+            use_p384 == JNI_TRUE,
+        )
     })
 }
 
@@ -760,6 +856,7 @@ fn native_register_zero_trust_warp(
     locale: JString<'_>,
     team: JString<'_>,
     callback_uri: JString<'_>,
+    use_p384: bool,
 ) -> jbyteArray {
     let locale = match locale.try_to_string(environment) {
         Ok(value) => value,
@@ -782,7 +879,7 @@ fn native_register_zero_trust_warp(
             return std::ptr::null_mut();
         }
     };
-    let envelope = match register_zero_trust_warp(&locale, &team, &callback_uri) {
+    let envelope = match register_zero_trust_warp(&locale, &team, &callback_uri, use_p384) {
         Ok(value) => value,
         Err(error) => {
             throw_io_error(environment, &error);
@@ -1132,7 +1229,18 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeVpn
             let request = request_json
                 .try_to_string(environment)
                 .map_err(|_| "VPN_GATE_REQUEST_INVALID")?;
-            let request = vpngate::parse_request(&request)?;
+            let mut request = vpngate::parse_request(&request)?;
+            if request.command == "list" {
+                request.region_ipv6_available = environment
+                    .call_method(
+                        &vpn_service,
+                        jni_str!("hasRegionIpv6"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )
+                    .and_then(|v| v.z())
+                    .unwrap_or(false);
+            }
             #[cfg(target_os = "android")]
             let networks = android_runtime::internal_networks();
             #[cfg(not(target_os = "android"))]
@@ -1179,7 +1287,7 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeVpn
                         .new_global_ref(vpn_service)
                         .map_err(|_| "VPN_GATE_UNAVAILABLE")?,
                     policy: AndroidSocketRoutePolicy::Proxy,
-                    network_generation: AtomicU64::new(generation),
+                    network_generation: NetworkGeneration::new(generation),
                     physical_watch: OnceLock::new(),
                 });
                 Some(vpngate::FetchContext {
@@ -1348,7 +1456,7 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeEnd
                         java_vm,
                         service: service_ref,
                         policy,
-                        network_generation: AtomicU64::new(generation),
+                        network_generation: NetworkGeneration::new(generation),
                         physical_watch: OnceLock::new(),
                     };
                     (
@@ -1521,6 +1629,8 @@ struct AndroidProfile {
     #[serde(default)]
     disable_quic: bool,
     #[serde(default)]
+    warp_ipv4_only: bool,
+    #[serde(default)]
     vpn_gate: usque_core::vpngate::VpnGateSettings,
     #[serde(default)]
     data_plane: usque_core::DataPlaneMode,
@@ -1552,6 +1662,12 @@ struct AndroidProfile {
     dns_v6: String,
     dns_mode: String,
     kill_switch: bool,
+    #[serde(default)]
+    private_network: usque_core::config::PrivateNetwork,
+    #[serde(default)]
+    mesh_inbound: bool,
+    #[serde(default)]
+    exit_region: Option<Box<usque_core::exit_region::ExitRegionSettings>>,
     allow_lan: bool,
     auto_connect: bool,
     #[serde(default)]
@@ -1775,8 +1891,12 @@ fn android_profile_to_core(source: AndroidProfile) -> Result<Profile, String> {
             parse_value(&source.dns_v4, "DNS IPv4")?,
             parse_value(&source.dns_v6, "DNS IPv6")?,
         ],
+        private_network: source.private_network,
+        mesh_inbound: source.mesh_inbound,
+        exit_region: source.exit_region,
         allow_lan: source.allow_lan,
         disable_quic: source.disable_quic,
+        warp_ipv4_only: source.warp_ipv4_only,
         split_exclusions: source
             .bypass_cidrs
             .iter()
@@ -2061,6 +2181,23 @@ fn apply_profile_command(config_path: &str, request_json: &str) -> Result<String
         })
         .transpose()?;
     let clear_all_data = matches!(&command, AndroidConfigCommand::ClearAllData);
+    // The UI process can download rules independently of the service. Use
+    // a separate stable lease so downloads never block ordinary settings.
+    let _downloads = if clear_all_data
+        || matches!(
+            &command,
+            AndroidConfigCommand::DownloadGeoRules { .. }
+                | AndroidConfigCommand::UpdateAdsRules
+                | AndroidConfigCommand::UpdateAllGeoRules
+        ) {
+        Some(
+            ConfigStore::new(config_path.with_file_name("geo-cache.json"))
+                .lock_exclusive()
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
     let store = ConfigStore::new(config_path);
     if matches!(
         command,
@@ -2606,7 +2743,12 @@ fn apply_profile_command(config_path: &str, request_json: &str) -> Result<String
     }
 
     usque_core::scenarios::retire_restore_after_change(&before, &mut config);
-    config.validate().map_err(|error| error.to_string())?;
+    if changed {
+        config.validate()
+    } else {
+        config.validate_for_read()
+    }
+    .map_err(|error| error.to_string())?;
     if changed {
         if let Some(active) = config.active_profile()
             && active.chain_enabled()
@@ -2617,10 +2759,27 @@ fn apply_profile_command(config_path: &str, request_json: &str) -> Result<String
                 &active,
             )?;
         }
+        if let Some(helper) = config
+            .active_profile()
+            .and_then(|p| p.manual_region_helper())
+        {
+            let parent = store.path().parent().ok_or("Invalid storage path")?;
+            if let Some(s) = &helper.vpn_gate.selection {
+                usque_core::vpngate::CatalogueStore::new(parent)
+                    .pin(s)
+                    .map_err(|e| e.to_string())?;
+            }
+            chain_exit::prepare(parent, &helper)?;
+        }
         if config.network.vpn_gate != previous_gate {
             vpngate::pin_settings(store.path(), &config.network.vpn_gate, &previous_gate)?;
         }
-        store.save(&config).map_err(|error| error.to_string())?;
+        store.save(&config).map_err(|error| match error {
+            usque_core::storage::StoreError::CommitUncertain(_) => {
+                "PROFILE_COMMIT_UNCERTAIN".to_owned()
+            }
+            other => other.to_string(),
+        })?;
         if config.network.vpn_gate.selection != previous_gate.selection {
             let mut retained = usque_core::scenarios::retained_vpn_gate_selections(&config);
             if let Some(server) = engine_snapshot()
@@ -2642,7 +2801,9 @@ fn apply_profile_command(config_path: &str, request_json: &str) -> Result<String
             usque_core::chain_exit::store::clear_library(dir)
                 .map_err(|_| "Chain profile cleanup failed")?;
             endpoint_subscriptions::cancel_all_and_clear(dir)?;
-            let _ = std::fs::remove_file(store.backup_path());
+            store
+                .clear_downloads_and_backup()
+                .map_err(|_| "Cache cleanup failed")?;
         }
     }
     serde_json::to_string(&android_profile_catalog(&config)).map_err(|error| error.to_string())
@@ -2657,24 +2818,9 @@ fn apply_geo_command(
         .ok_or_else(|| "Android profile-store path is invalid".to_owned())?;
     match command {
         AndroidConfigCommand::ListGeoRules => {
-            let (entries, last_successful_update_unix_milliseconds) =
-                usque_core::list_geo_rules(cache_dir).map_err(|error| error.to_string())?;
-            let (has_global_geosite, global_geosite_updated_unix_milliseconds) =
-                usque_core::global_geosite_status(cache_dir);
-            serde_json::to_string(&serde_json::json!({
-                "entries": entries.iter().map(|entry| serde_json::json!({
-                    "country_code": entry.country_code,
-                    "has_geoip": entry.has_geoip,
-                    "has_geosite": entry.has_geosite,
-                    "last_updated_unix_milliseconds": entry.last_updated_unix_milliseconds,
-                })).collect::<Vec<_>>(),
-                "last_successful_update_unix_milliseconds": last_successful_update_unix_milliseconds,
-                "has_global_geosite": has_global_geosite,
-                "global_geosite_updated_unix_milliseconds": global_geosite_updated_unix_milliseconds,
-                "has_ads": usque_geo::AdsRules::load(cache_dir).is_ok(),
-                "ads_revision": usque_geo::AdsRules::load(cache_dir).map(|ads| ads.revision().to_owned()).unwrap_or_default(),
-            }))
-            .map_err(|error| error.to_string())
+            let status = usque_core::geo_rules::geo_rules_status(cache_dir)
+                .map_err(|error| error.to_string())?;
+            serde_json::to_string(&status).map_err(|error| error.to_string())
         }
         AndroidConfigCommand::DownloadGeoRules { country_code } => {
             geo_update_json(cache_dir, Some(country_code), false)
@@ -2788,6 +2934,18 @@ fn android_profile_value(
     binding: Option<&IdentityProvider>,
     managed_endpoint_ips_present: bool,
 ) -> serde_json::Value {
+    let mut value = android_profile_fields(profile, binding, managed_endpoint_ips_present);
+    value["routing"] = serde_json::json!(profile.routing);
+    value
+}
+
+// The settings serializer writes routing directly from the borrowed Profile.
+// Keep the Android field names, defaults and credential projection shared.
+fn android_profile_fields(
+    profile: &Profile,
+    binding: Option<&IdentityProvider>,
+    managed_endpoint_ips_present: bool,
+) -> serde_json::Value {
     let dns_ipv4 = profile
         .dns_servers
         .iter()
@@ -2829,6 +2987,7 @@ fn android_profile_value(
         "masque_connections": profile.masque_connections,
         "data_plane": profile.data_plane,
         "disable_quic": profile.disable_quic,
+        "warp_ipv4_only": profile.warp_ipv4_only,
         "ip_policy": match profile.ip_policy {
             IpPolicy::Auto => "automatic",
             IpPolicy::PreferIpv4 => "preferIpv4",
@@ -2862,6 +3021,9 @@ fn android_profile_value(
             DnsMode::System => "system",
         },
         "kill_switch": profile.kill_switch,
+        "private_network": profile.private_network,
+        "mesh_inbound": profile.mesh_inbound,
+        "exit_region": profile.exit_region,
         "allow_lan": profile.allow_lan,
         "auto_connect": profile.auto_connect,
         "bypass_cidrs": profile
@@ -2871,7 +3033,6 @@ fn android_profile_value(
             .collect::<Vec<_>>(),
         "geo_direct_countries": profile.geo_direct_countries,
         "bypass_domains": profile.bypass_domains,
-        "routing": profile.routing,
         "warp_dns": {
             "mode": match profile.warp_dns.mode {
                 WarpDnsMode::Plain => "plain",
@@ -2974,11 +3135,39 @@ fn listener_for_family(listeners: &[SocketAddr], ipv4: bool) -> SocketAddr {
         })
 }
 
+/// The generation used by exact socket binding is authoritative even when a
+/// separate JNI recovery snapshot is stale or unavailable.
+struct NetworkGeneration {
+    current: AtomicU64,
+    changes: tokio::sync::watch::Sender<()>,
+}
+
+impl NetworkGeneration {
+    fn new(initial: u64) -> Self {
+        Self {
+            current: AtomicU64::new(initial),
+            changes: tokio::sync::watch::channel(()).0,
+        }
+    }
+
+    fn get(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+
+    fn publish(&self, observed: u64) -> u64 {
+        let previous = self.current.fetch_max(observed, Ordering::AcqRel);
+        if observed > previous {
+            self.changes.send_replace(());
+        }
+        previous.max(observed)
+    }
+}
+
 struct AndroidSocketProtector {
     java_vm: JavaVM,
     service: Global<JObject<'static>>,
     policy: AndroidSocketRoutePolicy,
-    network_generation: AtomicU64,
+    network_generation: NetworkGeneration,
     physical_watch: OnceLock<tokio::sync::watch::Sender<PhysicalNetworkSnapshot>>,
 }
 
@@ -3018,8 +3207,7 @@ impl AndroidSocketProtector {
                 Ok(fields)
             })
             .ok();
-        let next =
-            decode_recovery_snapshot(fields, self.network_generation.load(Ordering::Acquire));
+        let next = decode_recovery_snapshot(fields, self.network_generation.get());
         publish_recovery_snapshot(&self.network_generation, sender, next);
     }
 
@@ -3039,7 +3227,7 @@ impl AndroidSocketProtector {
             .map_err(|_| "Android network generation is unavailable".to_owned())?;
         let generation = u64::try_from(generation)
             .map_err(|_| "Android network generation is invalid".to_owned())?;
-        let generation = publish_network_generation(&self.network_generation, generation);
+        let generation = self.network_generation.publish(generation);
         self.refresh_recovery_network();
         Ok(generation)
     }
@@ -3088,16 +3276,12 @@ impl AndroidSocketProtector {
     }
 }
 
-fn publish_network_generation(cached: &AtomicU64, observed: u64) -> u64 {
-    cached.fetch_max(observed, Ordering::AcqRel).max(observed)
-}
-
 fn publish_recovery_snapshot(
-    generation: &AtomicU64,
+    generation: &NetworkGeneration,
     sender: &tokio::sync::watch::Sender<PhysicalNetworkSnapshot>,
     next: PhysicalNetworkSnapshot,
 ) {
-    let generation = publish_network_generation(generation, next.generation);
+    let generation = generation.publish(next.generation);
     sender.send_if_modified(|current| {
         if next.generation < generation || next.generation < current.generation || *current == next
         {
@@ -3163,7 +3347,8 @@ mod recovery_snapshot_tests {
 
     #[test]
     fn stale_or_duplicate_callbacks_cannot_resurrect_a_network() {
-        let generation = AtomicU64::new(5);
+        let generation = NetworkGeneration::new(5);
+        let mut changes = generation.changes.subscribe();
         let (sender, mut receiver) =
             tokio::sync::watch::channel(decode_recovery_snapshot(Some([5, 1, 0]), 5));
         publish_recovery_snapshot(
@@ -3172,24 +3357,32 @@ mod recovery_snapshot_tests {
             decode_recovery_snapshot(Some([4, 1, 3]), 5),
         );
         assert!(!receiver.has_changed().unwrap());
+        assert!(!changes.has_changed().unwrap());
         publish_recovery_snapshot(
             &generation,
             &sender,
             decode_recovery_snapshot(Some([6, 1, 1]), 5),
         );
         assert_eq!(receiver.borrow_and_update().generation, 6);
-        assert_eq!(generation.load(Ordering::Acquire), 6);
+        assert_eq!(generation.get(), 6);
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
         publish_recovery_snapshot(
             &generation,
             &sender,
             decode_recovery_snapshot(Some([6, 1, 1]), 6),
         );
         assert!(!receiver.has_changed().unwrap());
+        assert!(!changes.has_changed().unwrap());
     }
 }
 
 #[async_trait::async_trait]
 impl SocketProtector for AndroidSocketProtector {
+    fn supports_masque_udp_rebind(&self) -> bool {
+        true
+    }
+
     fn subscribe_physical_network(
         &self,
     ) -> Option<tokio::sync::watch::Receiver<PhysicalNetworkSnapshot>> {
@@ -3199,8 +3392,11 @@ impl SocketProtector for AndroidSocketProtector {
         self.refresh_recovery_network();
         Some(sender.subscribe())
     }
+    fn subscribe_network_generation(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        Some(self.network_generation.changes.subscribe())
+    }
     fn protect(&self, socket: SocketHandle) -> Result<(), String> {
-        let expected_generation = self.network_generation.load(Ordering::Acquire);
+        let expected_generation = self.network_generation.get();
         self.bind_socket_for_generation(socket, expected_generation)
     }
 
@@ -3211,11 +3407,11 @@ impl SocketProtector for AndroidSocketProtector {
         _protocol: DirectProtocol,
         expected_generation: u64,
     ) -> Result<DirectEgressLease, String> {
-        if self.network_generation.load(Ordering::Acquire) != expected_generation {
+        if self.network_generation.get() != expected_generation {
             return Err(STALE_GENERATION_REASON.to_owned());
         }
         self.bind_socket_for_generation(socket, expected_generation)?;
-        if self.network_generation.load(Ordering::Acquire) != expected_generation {
+        if self.network_generation.get() != expected_generation {
             return Err(STALE_GENERATION_REASON.to_owned());
         }
         Ok(DirectEgressLease::for_generation(expected_generation))
@@ -3285,6 +3481,21 @@ impl SocketProtector for AndroidSocketProtector {
         self.policy.requires_vpn_protection()
     }
 
+    fn region_ipv6_available(&self) -> bool {
+        self.java_vm
+            .attach_current_thread(|environment| -> jni::errors::Result<_> {
+                environment
+                    .call_method(
+                        &self.service,
+                        jni_str!("hasRegionIpv6"),
+                        jni_sig!("()Z"),
+                        &[],
+                    )
+                    .and_then(|v| v.z())
+            })
+            .unwrap_or(false)
+    }
+
     fn endpoint_family_available(&self, endpoint: SocketAddr) -> Option<bool> {
         let mask = self
             .java_vm
@@ -3310,7 +3521,7 @@ impl SocketProtector for AndroidSocketProtector {
     }
 
     fn network_generation(&self) -> Option<u64> {
-        Some(self.network_generation.load(Ordering::Acquire))
+        Some(self.network_generation.get())
     }
 
     fn physical_dns_servers(&self) -> Vec<SocketAddr> {
@@ -3943,6 +4154,10 @@ struct NativeSnapshot {
     download_bytes_per_second: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     endpoint_source: Option<usque_core::EndpointSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region_helper_country: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region: Option<NativeRegion>,
     upload_bytes_per_second: u64,
     downloaded_bytes: u64,
     uploaded_bytes: u64,
@@ -3967,11 +4182,44 @@ struct NativeSnapshot {
     network_quality: Option<serde_json::Value>,
 }
 
+/// WARP exit region progress for the Android UI. Source kinds only: never a
+/// server address, name, identifier, credential or account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+struct NativeRegion {
+    searching: bool,
+    target_country: String,
+    attempts: u32,
+    max_attempts: u32,
+    deadline_unix_ms: u64,
+    sources: Vec<&'static str>,
+    verified_country: String,
+    source: &'static str,
+}
+
+#[cfg(any(test, target_os = "android"))]
+impl From<&usque_transport::RegionProgress> for NativeRegion {
+    fn from(region: &usque_transport::RegionProgress) -> Self {
+        Self {
+            searching: region.searching,
+            target_country: region.target_country.clone(),
+            attempts: region.attempts,
+            max_attempts: region.max_attempts,
+            deadline_unix_ms: region.deadline_unix_ms,
+            sources: region.sources.clone(),
+            verified_country: region.verified_country.clone(),
+            source: region.source,
+        }
+    }
+}
+
 impl NativeSnapshot {
     #[cfg(any(test, target_os = "android"))]
     fn finish_runtime(&mut self, mut gate: usque_core::vpngate::GateStatus) {
-        use usque_core::vpngate::{GateFailure, GateStage};
+        use usque_core::vpngate::{GateFailure, GateFailureSource, GateStage};
         self.ads_rule_revision.clear();
+        self.region_helper_country = None;
+        self.region = None;
         self.active_frontends.clear();
         self.active_listeners.clear();
         self.final_network = None;
@@ -3981,12 +4229,16 @@ impl NativeSnapshot {
         self.upload_bytes_per_second = 0;
         self.network_quality = None;
         if gate.stage != GateStage::Disabled {
+            if self.phase == "error" {
+                let source = if self.error_code.as_deref() == Some("ANDROID_RUNTIME_FAILED") {
+                    gate.failure_source.or(Some(GateFailureSource::Local))
+                } else {
+                    gate.failure_source_for_attempt()
+                };
+                gate.mark_error(gate.failure.unwrap_or(GateFailure::Transport), source);
+            }
             gate.warp_stage = Some("disconnected".into());
             gate.network = None;
-            if self.phase == "error" {
-                gate.stage = GateStage::Error;
-                gate.failure.get_or_insert(GateFailure::Transport);
-            }
         }
         self.vpn_gate = Some(gate);
     }
@@ -4006,6 +4258,8 @@ impl NativeSnapshot {
             transport: None,
             address_family: None,
             endpoint_source: None,
+            region_helper_country: None,
+            region: None,
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
             downloaded_bytes: 0,
@@ -4043,11 +4297,19 @@ mod session_pump;
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 mod tun_reads;
 
-fn continuous_connection_requested(json: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(json)
-        .ok()
-        .and_then(|value| value.get("continuous").and_then(serde_json::Value::as_bool))
-        .unwrap_or(false)
+/// Runtime metadata the service adds to the profile of a native start. Neither
+/// flag is part of the saved profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+struct StartMode {
+    continuous: bool,
+    /// The exit already worked in this connection.
+    recovering: bool,
+}
+impl StartMode {
+    fn requested(json: &str) -> Self {
+        serde_json::from_str(json).unwrap_or_default()
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4063,7 +4325,7 @@ pub extern "system" fn Java_io_github_georgexie2333_usque_NativeEngine_nativeWak
 
 fn start_engine(
     tun_file_descriptor: jint,
-    continuous: bool,
+    mode: StartMode,
     profile: Profile,
     identity: WarpIdentity,
     geo_cache_dir: PathBuf,
@@ -4085,7 +4347,7 @@ fn start_engine(
     {
         android_runtime::start(
             tun_file_descriptor,
-            continuous,
+            mode,
             profile,
             identity,
             geo_cache_dir,
@@ -4096,7 +4358,7 @@ fn start_engine(
     {
         let _ = (
             tun_file_descriptor,
-            continuous,
+            mode,
             profile,
             identity,
             geo_cache_dir,
@@ -4107,7 +4369,7 @@ fn start_engine(
 }
 
 fn start_proxy_engine(
-    continuous: bool,
+    mode: StartMode,
     profile: Profile,
     identity: WarpIdentity,
     geo_cache_dir: PathBuf,
@@ -4127,11 +4389,11 @@ fn start_proxy_engine(
     }
     #[cfg(target_os = "android")]
     {
-        android_runtime::start_proxy(continuous, profile, identity, geo_cache_dir, protector)
+        android_runtime::start_proxy(mode, profile, identity, geo_cache_dir, protector)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (continuous, profile, identity, geo_cache_dir, protector);
+        let _ = (mode, profile, identity, geo_cache_dir, protector);
         START_NOT_READY
     }
 }
@@ -4223,7 +4485,7 @@ fn detach_tun_engine() -> jint {
     }
 }
 
-fn register_consumer_warp(locale: &str) -> Result<Zeroizing<String>, String> {
+fn register_consumer_warp(locale: &str, use_p384: bool) -> Result<Zeroizing<String>, String> {
     if locale.trim().is_empty() || locale.chars().count() > 32 {
         return Err("USQUE_CONSUMER_INVALID_LOCALE".to_owned());
     }
@@ -4235,6 +4497,7 @@ fn register_consumer_warp(locale: &str) -> Result<Zeroizing<String>, String> {
         .map_err(|_| "USQUE_CONSUMER_HTTP_CLIENT_INITIALIZATION_FAILED".to_owned())?;
     let identity = runtime
         .block_on(client.register(&RegistrationOptions {
+            use_p384,
             terms_accepted: true,
             model: "Android".to_owned(),
             device_name: None,
@@ -4249,6 +4512,7 @@ fn register_consumer_warp(locale: &str) -> Result<Zeroizing<String>, String> {
 fn register_consumer_warp_with_license(
     locale: &str,
     license_key: &str,
+    use_p384: bool,
 ) -> Result<Zeroizing<String>, String> {
     if locale.trim().is_empty() || locale.chars().count() > 32 {
         return Err("USQUE_CONSUMER_INVALID_LOCALE".to_owned());
@@ -4262,6 +4526,7 @@ fn register_consumer_warp_with_license(
     let identity = runtime
         .block_on(client.register_with_license(
             &RegistrationOptions {
+                use_p384,
                 terms_accepted: true,
                 model: "Android".to_owned(),
                 device_name: None,
@@ -4301,6 +4566,7 @@ fn register_zero_trust_warp(
     locale: &str,
     team: &str,
     callback_uri: &str,
+    use_p384: bool,
 ) -> Result<Zeroizing<String>, String> {
     if locale.trim().is_empty() || locale.chars().count() > 32 {
         return Err("Android locale is invalid".to_owned());
@@ -4313,6 +4579,7 @@ fn register_zero_trust_warp(
     let result = runtime
         .block_on(client.register_zero_trust(
             &RegistrationOptions {
+                use_p384,
                 terms_accepted: true,
                 model: "Android".to_owned(),
                 device_name: None,
@@ -4468,6 +4735,20 @@ fn jni_command_abandoned(cancelled: &AtomicBool) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn panic_log_line_names_only_the_sanitized_location_and_thread() {
+        let location = std::panic::Location::caller();
+        assert_eq!(
+            super::panic_log_line(location, Some("usque-vpn")),
+            format!(
+                "Rust panic at crates/usque-android/src/lib.rs:{}:{} on thread usque-vpn",
+                location.line(),
+                location.column()
+            )
+        );
+        assert!(super::panic_log_line(location, Some("a b")).ends_with("on thread other"));
+    }
+
+    #[test]
     fn a_provider_job_in_another_process_fences_account_mutations() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("profiles-v2.json");
@@ -4566,6 +4847,7 @@ mod tests {
             snapshot.finish_runtime(GateStatus {
                 stage: GateStage::Error,
                 warp_stage: Some("error".into()),
+                failure_source: Some(usque_core::vpngate::GateFailureSource::Warp),
                 failure: Some(GateFailure::Transport),
                 ..Default::default()
             });
@@ -4575,7 +4857,25 @@ mod tests {
             assert_eq!(wire["failure"]["retryable"], false);
             assert_eq!(wire["vpn_gate"]["warp_stage"], "disconnected");
             assert_eq!(wire["vpn_gate"]["failure"], "transport");
+            assert_eq!(wire["vpn_gate"]["failure_source"], "warp");
         }
+    }
+
+    #[test]
+    fn android_interface_error_during_reconnect_is_local() {
+        use usque_core::vpngate::{GateFailureSource, GateStage, GateStatus};
+        let mut snapshot = super::NativeSnapshot::disconnected();
+        snapshot.phase = "error".into();
+        snapshot.error_code = Some("ANDROID_RUNTIME_FAILED".into());
+        snapshot.finish_runtime(GateStatus {
+            stage: GateStage::Reconnecting,
+            warp_stage: Some("connected".into()),
+            ..Default::default()
+        });
+        assert_eq!(
+            snapshot.vpn_gate.unwrap().failure_source,
+            Some(GateFailureSource::Local)
+        );
     }
 
     #[test]
@@ -4599,7 +4899,7 @@ mod tests {
             });
             snapshot.network_quality = Some(network_quality_value(&quality));
             snapshot.finish_runtime(GateStatus {
-                stage: GateStage::Connected,
+                stage: GateStage::Negotiating,
                 warp_stage: Some("connected".into()),
                 failure: reason,
                 ..Default::default()
@@ -4610,6 +4910,7 @@ mod tests {
             assert!(wire.get("network_quality").is_none());
             assert_eq!(wire["vpn_gate"]["stage"], "error");
             assert_eq!(wire["vpn_gate"]["warp_stage"], "disconnected");
+            assert_eq!(wire["vpn_gate"]["failure_source"], "proxy_node");
             assert_eq!(
                 wire["vpn_gate"]["failure"],
                 serde_json::to_value(reason.unwrap_or(GateFailure::Transport)).unwrap()
@@ -4632,20 +4933,16 @@ mod tests {
     }
     #[test]
     fn authoritative_generation_catches_preinstall_notification_and_never_rolls_back() {
-        let captured_before_install = std::sync::atomic::AtomicU64::new(7);
-        assert_eq!(
-            super::publish_network_generation(&captured_before_install, 8),
-            8
-        );
+        let captured_before_install = NetworkGeneration::new(7);
+        let mut changes = captured_before_install.changes.subscribe();
+        assert_eq!(captured_before_install.publish(8), 8);
+        assert!(changes.has_changed().unwrap());
+        changes.mark_unchanged();
         // A callback queued before reconciliation cannot overwrite newer data.
-        assert_eq!(
-            super::publish_network_generation(&captured_before_install, 7),
-            8
-        );
-        assert_eq!(
-            super::publish_network_generation(&captured_before_install, 9),
-            9
-        );
+        assert_eq!(captured_before_install.publish(7), 8);
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(captured_before_install.publish(9), 9);
+        assert!(changes.has_changed().unwrap());
     }
 
     use super::*;
@@ -4735,8 +5032,8 @@ mod tests {
     #[test]
     fn consumer_registration_errors_never_use_zero_trust_codes() {
         for error in [
-            register_consumer_warp("").unwrap_err(),
-            register_consumer_warp_with_license("", "unused").unwrap_err(),
+            register_consumer_warp("", false).unwrap_err(),
+            register_consumer_warp_with_license("", "unused", false).unwrap_err(),
         ] {
             assert!(!error.contains("USQUE_ZT_"), "{error}");
         }
@@ -4854,6 +5151,25 @@ mod tests {
             usque_core::classify_reconfigure(&attached, &rotated),
             usque_core::ReconfigureClass::HotFrontends
         );
+    }
+
+    #[test]
+    fn android_warp_exit_round_trips_and_requires_a_boolean() {
+        let mut value: serde_json::Value = serde_json::from_str(&valid_profile_json()).unwrap();
+        assert!(
+            !parse_android_profile(&value.to_string())
+                .unwrap()
+                .warp_ipv4_only
+        );
+        value["warp_ipv4_only"] = serde_json::json!(true);
+        let profile = parse_android_profile(&value.to_string()).unwrap();
+        assert!(profile.uses_ipv4_only_warp_exit());
+        assert_eq!(
+            android_profile_value(&profile, None, false)["warp_ipv4_only"],
+            true
+        );
+        value["warp_ipv4_only"] = serde_json::json!("true");
+        assert!(parse_android_profile(&value.to_string()).is_err());
     }
 
     #[test]
@@ -5009,6 +5325,12 @@ mod tests {
         assert_eq!(
             parse_android_profile(&source.to_string()).unwrap_err(),
             "WARP_DNS_BOOTSTRAP_INVALID"
+        );
+        source["warp_ipv4_only"] = serde_json::json!(true);
+        source["warp_dns"]["bootstrap_ips"] = serde_json::json!(["2606:4700:4700::1111"]);
+        assert_eq!(
+            parse_android_profile(&source.to_string()).unwrap_err(),
+            "WARP_DNS_IPV4_REQUIRED"
         );
         source["warp_dns"]["bootstrap_ips"] = serde_json::json!([]);
         assert!(
@@ -6336,11 +6658,20 @@ mod tests {
                 .is_empty()
         );
 
+        let cache = config_path.parent().unwrap();
+        for file in ["geo/geoip/CN.dat", "vpngate/pool-cache.json"] {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"test").unwrap();
+        }
+        std::fs::write(cache.join("unrelated"), b"keep").unwrap();
         let cleared = apply_profile_command(
             config_path.to_str().unwrap(),
             &serde_json::json!({"command": "clear_all_data"}).to_string(),
         )
         .unwrap();
+        assert!(cache.join("unrelated").exists());
+        assert!(!cache.join("geo").exists() && !cache.join("vpngate").exists());
         let cleared: serde_json::Value = serde_json::from_str(&cleared).unwrap();
         assert_eq!(cleared["profiles"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -6565,8 +6896,8 @@ mod tests {
 
     #[test]
     fn automatic_registration_rejects_invalid_locale_before_network_access() {
-        assert!(register_consumer_warp("").is_err());
-        assert!(register_consumer_warp(&"x".repeat(33)).is_err());
+        assert!(register_consumer_warp("", false).is_err());
+        assert!(register_consumer_warp(&"x".repeat(33), false).is_err());
     }
 }
 

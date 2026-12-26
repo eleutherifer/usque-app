@@ -35,6 +35,8 @@ const Map<String, String> kUiWorkflowTr = <String, String>{
   'discard_changes_body': 'Uygulanmamış düzenlemeler kaybolacak.',
   'keep_editing': 'Düzenlemeye devam et',
   'discard_changes': 'Değişiklikleri at',
+  'listener_port_conflict':
+      'Bu adreste {port} bağlantı noktasını zaten {protocol} kullanıyor.',
   'invalid_port': '1 ile 65535 arasında bir port girin.',
   'listener_exposure': 'Dinleyici adresleri yerel ağ erişimine izin verir',
   'invalid_ipv4': 'Geçerli bir IPv4 adresi girin, örneğin 127.0.0.1.',
@@ -471,6 +473,23 @@ const Map<String, String> kChainTr = <String, String>{
   'file_busy': 'Bir dosya seçici zaten açık.',
   'connected': 'Bağlandı',
   'connecting': 'Bağlanıyor',
+  'connecting_warp': 'WARP’a bağlanılıyor',
+  'connecting_node': 'Proxy düğümüne bağlanılıyor',
+  'configuring_network': 'Ağ yapılandırılıyor',
+  'reconnecting_warp': 'WARP’a yeniden bağlanılıyor',
+  'reconnecting_node': 'Proxy düğümüne yeniden bağlanılıyor',
+  'warp_failed': 'WARP bağlantısı başarısız',
+  'node_failed': 'Proxy düğümü bağlantısı başarısız',
+  'node_error':
+      'WARP bağlantısı kuruldu ancak proxy düğümüne bağlanılamadı. Düğüm ayarlarını kontrol edin veya başka bir düğüm seçin.',
+  'node_auth_error':
+      'WARP bağlantısı kuruldu ancak proxy düğümünde kimlik doğrulanamadı. Düğümün oturum açma bilgilerini kontrol edin.',
+  'node_certificate_error':
+      'WARP bağlantısı kuruldu ancak proxy düğümünün sertifikası doğrulanamadı. Düğüm ayarlarını kontrol edin.',
+  'node_protocol_error':
+      'WARP bağlantısı kuruldu ancak proxy düğümüyle anlaşma sağlanamadı. Düğümün protokolünü ve ayarlarını kontrol edin.',
+  'unknown_chain_error':
+      'Hangi adımın başarısız olduğu belirlenemedi. Tanılamayı çalıştırın.',
   'error': 'Bağlantı başarısız',
   'no_selection': 'Yapılandırma seçilmedi',
   'l4': 'Bu yapılandırma UDP gerektirir; L4 UDP’yi desteklemez.',
@@ -492,6 +511,8 @@ const Map<String, String> kChainTr = <String, String>{
       'Bu yapılandırmayı silmeden önce başka bir yapılandırma seçin veya kayıtlı seçimi temizleyin.',
   'stale_revision': 'Yapılandırma değişti. Listeyi yenileyip yeniden deneyin.',
   'secure_storage_failed': 'Şifreli yapılandırma okunamadı veya kaydedilemedi.',
+  'invalid_syntax':
+      'Bölüm başlığını kontrol edin veya “anahtar = değer” biçimini kullanın.',
   'invalid_configuration':
       'Yapılandırma geçersiz veya desteklenmeyen seçenekler içeriyor.',
   'looks_like_wireguard':

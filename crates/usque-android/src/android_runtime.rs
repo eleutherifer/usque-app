@@ -119,7 +119,7 @@ struct EngineHandle {
 
 pub(super) fn start(
     tun_file_descriptor: i32,
-    continuous: bool,
+    mode: super::StartMode,
     profile: Profile,
     identity: WarpIdentity,
     geo_cache_dir: PathBuf,
@@ -128,7 +128,7 @@ pub(super) fn start(
     spawn_runtime(
         "usque-vpn",
         Some(tun_file_descriptor),
-        continuous,
+        mode,
         profile,
         identity,
         geo_cache_dir,
@@ -137,7 +137,7 @@ pub(super) fn start(
 }
 
 pub(super) fn start_proxy(
-    continuous: bool,
+    mode: super::StartMode,
     profile: Profile,
     identity: WarpIdentity,
     geo_cache_dir: PathBuf,
@@ -146,7 +146,7 @@ pub(super) fn start_proxy(
     spawn_runtime(
         "usque-proxy",
         None,
-        continuous,
+        mode,
         profile,
         identity,
         geo_cache_dir,
@@ -156,19 +156,21 @@ pub(super) fn start_proxy(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "startup carries the continuous command flag alongside the owned native inputs"
+    reason = "startup carries the requested start mode alongside the owned native inputs"
 )]
 fn spawn_runtime(
     thread_name: &str,
     tun_file_descriptor: Option<i32>,
-    continuous: bool,
+    mode: super::StartMode,
     profile: Profile,
     identity: WarpIdentity,
     geo_cache_dir: PathBuf,
     protector: Arc<AndroidSocketProtector>,
 ) -> i32 {
+    let mut profile = profile;
+    profile.apply_region_transport();
     let connection_deadline =
-        Arc::new(Mutex::new((!continuous).then(|| {
+        Arc::new(Mutex::new((!mode.continuous).then(|| {
             Instant::now() + usque_core::endpoint_connection_budget(&profile)
         })));
     clear_last_start_error();
@@ -188,7 +190,7 @@ fn spawn_runtime(
         },
         None => None,
     };
-    let tls_identity = match MasqueTlsIdentity::from_warp_identity(&identity) {
+    let mut tls_identity = match MasqueTlsIdentity::from_warp_identity(&identity) {
         Ok(identity) => identity,
         Err(_) => return START_TRANSPORT_FAILURE,
     };
@@ -208,6 +210,25 @@ fn spawn_runtime(
             return START_TRANSPORT_FAILURE;
         }
     };
+    if profile.active_region().is_some() {
+        let manual = match profile.manual_region_helper() {
+            None => None,
+            Some(helper) => match super::chain_exit::prepare_node(&geo_cache_dir, &helper) {
+                Ok(selected) => selected,
+                Err(_) => return START_INVALID_PROFILE,
+            },
+        };
+        if tls_identity
+            .bind_exit_region(&profile, &geo_cache_dir, manual)
+            .is_err()
+        {
+            return START_INVALID_PROFILE;
+        }
+        #[cfg(feature = "wireguard")]
+        if let Ok(cipher) = super::chain_exit::profile_cipher() {
+            tls_identity.bind_smart_proton(&geo_cache_dir, cipher);
+        }
+    }
     let selected_gate = if profile.chain_enabled() {
         let selected = super::chain_exit::prepare(&geo_cache_dir, &profile)
             .ok()
@@ -265,7 +286,7 @@ fn spawn_runtime(
                 }
             };
             runtime.block_on(run(
-                continuous,
+                mode,
                 tun,
                 profile,
                 tls_identity,
@@ -295,7 +316,7 @@ fn spawn_runtime(
         thread: Arc::new(Mutex::new(Some(thread))),
     });
     drop(slot);
-    if continuous {
+    if mode.continuous {
         return START_OK;
     }
 
@@ -452,7 +473,7 @@ pub(super) fn notify_network_changed(generation: u64) {
         return;
     };
     if let Some(handle) = slot.as_ref() {
-        super::publish_network_generation(&handle.protector.network_generation, generation);
+        handle.protector.network_generation.publish(generation);
         handle.protector.refresh_recovery_network();
     }
 }
@@ -568,16 +589,13 @@ fn last_start_error() -> Option<NativeSnapshot> {
     reason = "session startup owns optional TUN, profile, identity, protector, pin refresh, cancellation, status, start handshake, and reconfigure commands"
 )]
 async fn run(
-    continuous: bool,
+    mode: super::StartMode,
     tun: Option<OwnedFd>,
     profile: Profile,
     identity: MasqueTlsIdentity,
     protector: Arc<dyn SocketProtector>,
     geo_policy: Arc<GeoDirectPolicy>,
-    selected_gate: Option<(
-        usque_core::vpngate::ServerSummary,
-        usque_core::vpngate::PreparedProfile,
-    )>,
+    selected_gate: Option<usque_transport::GateSelection>,
     cache_dir: PathBuf,
     pin_refresher: Arc<dyn EndpointPinRefresher>,
     cancellation: CancellationToken,
@@ -629,6 +647,26 @@ async fn run(
             }
         }
     }));
+    let (region_tx, mut region_rx) = tokio::sync::watch::channel(None);
+    let region_status = Arc::clone(&status);
+    let region_cancel = cancellation.clone();
+    let _region_watch = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = region_cancel.cancelled() => break,
+                changed = region_rx.changed() => {
+                    if changed.is_err() { break; }
+                    if let Ok(mut snapshot) = region_status.lock() {
+                        if region_cancel.is_cancelled() { break; }
+                        snapshot.region = region_rx
+                            .borrow_and_update()
+                            .as_ref()
+                            .map(super::NativeRegion::from);
+                    }
+                }
+            }
+        }
+    }));
     let startup_telemetry = usque_transport::ConnectionTelemetry::default();
     let mut tunnel = {
         let startup = Box::pin(DataPlaneRuntime::start_with_vpngate_and_telemetry(
@@ -638,7 +676,8 @@ async fn run(
             Some(pin_refresher),
             geo_policy,
             usque_transport::VpnGateStart {
-                continuous,
+                continuous: mode.continuous,
+                recovering: mode.recovering,
                 selected: selected_gate,
                 status: Some(gate_tx.clone()),
                 cancellation: cancellation.clone(),
@@ -647,6 +686,7 @@ async fn run(
                     .ok()
                     .and_then(|value| *value)
                     .map(tokio::time::Instant::from_std),
+                region: Some(region_tx.clone()),
             },
             startup_telemetry.clone(),
         ));
@@ -759,21 +799,22 @@ fn spawn_exit_probe(context: &GateContext, tunnel: &DataPlaneRuntime, profile: &
         .chain_enabled()
         .then(|| tunnel.gate_status().generation);
     tokio::spawn(async move {
-        if network.wait_until_ready().await.is_err() {
-            return;
-        }
-        if let Some(Ok(exit)) = run_probe(&cancellation, network.probe_exit()).await
-            && let Ok(mut snapshot) = status.lock()
-            && !cancellation.is_cancelled()
-            && gate_generation.is_none_or(|generation| {
-                snapshot.vpn_gate.as_ref().is_some_and(|gate| {
-                    gate.generation == generation
-                        && gate.stage == usque_core::vpngate::GateStage::Connected
+        let session = cancellation.clone();
+        let follow = network.follow_exit(|exit| {
+            if let Ok(mut snapshot) = status.lock()
+                && !session.is_cancelled()
+                && gate_generation.is_none_or(|generation| {
+                    snapshot.vpn_gate.as_ref().is_some_and(|gate| {
+                        gate.generation == generation
+                            && gate.stage == usque_core::vpngate::GateStage::Connected
+                    })
                 })
-            })
-        {
-            apply_exit(&mut snapshot, exit);
-        }
+            {
+                apply_exit(&mut snapshot, exit);
+            }
+            std::future::ready(())
+        });
+        run_probe(&cancellation, follow).await;
     });
 }
 
@@ -1010,7 +1051,7 @@ async fn run_session(
                     }
                 }
                 SessionDataEvent::Tick => {
-                    let quality = tunnel.subscribe_network_quality().borrow().clone();
+                    let quality = tunnel.network_quality();
                     super::connection_timeline::publish_for(timeline_generation, tunnel.connection_timeline(), quality.connection_id.map(|id| id.0), false);
                     update_health(&status, &tunnel, &profile);
                     update_frontends(&status, &tunnel);
@@ -1034,7 +1075,7 @@ async fn run_session(
                         snapshot.uploaded_bytes = current.bytes_sent;
                         snapshot.downloaded_bytes = current.bytes_received;
                         snapshot.network_quality = usque_transport::PRODUCTION_NETWORK_FEATURES.network_quality_metrics
-                            .then(|| super::network_quality_value(&tunnel.network_quality()));
+                            .then(|| super::network_quality_value(&quality));
                     }
                     last_sample = now;
                     last_traffic = current;
@@ -1127,10 +1168,12 @@ async fn run_session(
         true,
     );
     gate_context.exit_probe.cancel();
+    // Preserve the failing hop before cancellation changes underlay health.
+    let final_gate = tunnel.gate_status();
     cancellation.cancel();
     tunnel.cancel_immediately();
     if let Ok(mut snapshot) = status.lock() {
-        snapshot.finish_runtime(tunnel.gate_status());
+        snapshot.finish_runtime(final_gate);
     }
     pending_send.set(None);
     drop(pending_write.take());
@@ -1163,7 +1206,7 @@ async fn handle_runtime_command(
                 gate_context.exit_probe.cancel();
                 detach_tun_locked(tunnel, tun, tun_io);
                 tunnel
-                    .fail_gate(usque_core::vpngate::GateFailure::Configuration)
+                    .fail_local_gate(usque_core::vpngate::GateFailure::Configuration)
                     .await;
                 update_health(status, tunnel, profile);
                 update_frontends(status, tunnel);
@@ -1177,6 +1220,7 @@ async fn handle_runtime_command(
             cancelled,
         } => {
             // Store updates are next-session preferences, not live CC changes.
+            next.apply_region_transport();
             next.congestion_control = profile.congestion_control;
             if super::jni_command_abandoned(&cancelled) {
                 let _ = reply.send(START_PLATFORM_FAILURE);
@@ -1403,6 +1447,7 @@ async fn handle_runtime_command(
             reply,
             cancelled,
         } => {
+            next.apply_region_transport();
             next.congestion_control = profile.congestion_control;
             if super::jni_command_abandoned(&cancelled) {
                 let _ = reply.send(START_PLATFORM_FAILURE);
@@ -1508,16 +1553,15 @@ fn detach_tun_locked(
 }
 
 fn apply_exit(snapshot: &mut NativeSnapshot, exit: usque_core::ExitInfo) {
-    let location = exit.primary_location().cloned();
-    let flag_svg = location.as_ref().and_then(|value| value.flag_svg.clone());
     snapshot.exit_ipv4 = exit.ipv4.map(|address| address.to_string());
     snapshot.exit_ipv6 = exit.ipv6.map(|address| address.to_string());
-    snapshot.exit_city = location.as_ref().and_then(|value| value.city.clone());
-    snapshot.exit_country = location.as_ref().and_then(|value| value.country.clone());
-    snapshot.exit_country_code = location
-        .as_ref()
-        .and_then(|value| value.country_code.clone());
-    snapshot.exit_flag_svg = flag_svg;
+    // The interface names the country and draws its flag from the code.
+    snapshot.exit_city = None;
+    snapshot.exit_country = None;
+    snapshot.exit_country_code = exit
+        .primary_location()
+        .map(|location| location.country_code.clone());
+    snapshot.exit_flag_svg = None;
 }
 
 fn update_health(
@@ -1533,6 +1577,7 @@ fn update_health(
     let path = health.path();
     snapshot.endpoint_source =
         usque_core::EndpointSource::for_profile(profile, path.endpoint_family);
+    snapshot.region_helper_country = tunnel.underlay_monitor().region_helper_country();
     snapshot.transport = Some(
         match path.transport {
             Transport::Http3 => "h3",
@@ -1570,6 +1615,7 @@ fn update_health(
             let connected = usque_core::ConnectionPhase::connected_tunnel(
                 path.ipv4_available,
                 path.ipv6_available,
+                profile.uses_ipv4_only_warp_exit(),
                 Some(&gate),
             ) == usque_core::ConnectionPhase::Connected;
             snapshot.phase = if connected { "connected" } else { "degraded" }.to_owned();

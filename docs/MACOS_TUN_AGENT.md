@@ -11,9 +11,9 @@ under a key in the user's login Keychain.
 both Engine and Agent) after automated macOS 15 arm64/x86_64 runner acceptance
 and maintainer live testing across macOS hardware. Install the background
 service on the setup wizard's permissions page or later in **Settings**. Usque
-reopens automatically after the first installation; reopen it manually after a
-service update. A matching Engine and Agent, network preflight and clean
-recovery state enable the TUN switch in Home and Proxy.
+reopens automatically after the first installation. An idle repair can restart
+the Engine without closing the window. A matching Engine and Agent, network
+preflight and clean recovery state enable the TUN switch in Home and Proxy.
 
 Manual hosted tests exercise selected network failures on disposable Macs.
 Opt-in TUN test DMGs (`python3 tool/macos_package.py build --arch arm64 --test-tun`
@@ -44,7 +44,9 @@ preserved and is not built or installed by the default Agent package.
 The Agent durably records each intent before changing the system and reads back
 actual state before acknowledging it. Startup establishes protection before
 physical egress, remote connection, utun configuration, DNS and routes. The
-packet pump is attached before Commit and final frontend admission.
+packet pump is attached before Commit. It only processes queued packets after
+the Agent confirms Commit, so initial traffic cannot race authorization for
+direct sockets. A cancelled or failed handoff discards the pending pump.
 
 Physical sockets are created by root, bound to the selected interface/source,
 and connected to the exact authorized peer before descriptor handoff. PF permits
@@ -54,6 +56,24 @@ idempotent; a first `ENOTCONN` never proves revocation. Cleanup still attempts
 PF removal after shutdown errors and retains descriptors if removal is uncertain.
 Connected Darwin UDP uses peer-preserving sends; TCP handoff completes the
 already initiated connection instead of reconnecting it.
+
+The Agent limits a session to 128 physical socket leases. After checking
+ownership, network generation, protection and destination policy, a full
+table rejects a new socket with `MACOS_FAILURE_SOCKET_CAPACITY` (16) before
+allocating an FD or changing any permits. The Engine keeps the owner stream
+for existing traffic, lease releases, Status and Disconnect. A new request
+can use a slot once release is confirmed. A generic I/O error, uncertain
+permit removal or malformed response cannot grant this exception.
+
+For a lost session, start with the first `fatal=true` Agent request. The
+Engine records the operation, socket purpose when applicable, typed failure
+or I/O category, sequence, queue wait and RPC duration, including asynchronous
+socket releases. A later `NotConnected` means the shared client was already
+closed. Capacity refusals report the full lease count and limit, with repeats
+summarized per connection. The `tun_start` field distinguishes `initial`,
+`guarded_resume` and `rebuild`. A fresh Prepare cannot take over a retained
+transaction, so a series of fresh starts alone does not prove retention.
+No request body, peer address, session identifier or descriptor is logged.
 
 Kill Switch retains the guard after Engine/IPC loss. Reconnection by the same
 user transfers the session through a persisted successor fence while keeping
@@ -183,11 +203,15 @@ package hash for each run. A loopback test cannot observe physical egress.
 
 Build the matching architecture using [packaging instructions](MACOS_DEVELOPMENT_PACKAGING.md),
 copy the manually trusted app to Applications and open it. The setup wizard's
-permissions page requests administrator authorization once if installation is needed.
+permissions page checks the installed service without prompting. Choose
+**Authorize and install** to start installation. The macOS authorization dialog
+names `osascript`, which Usque uses to launch the maintenance tool.
 You can cancel and retry on that page, or continue setup and install later in
 **Settings → macOS background service**. Installing the service reopens Usque
 with the pinned Engine after cleanup. Setup resumes at the saved step.
-After a repair or replacement, reopen Usque to use the updated service.
+After repair, Usque restarts its Engine in place only when the new service
+confirms cleanup, no tunnels are hosted and Disconnect succeeds. If a restart
+notice remains, finish any pending recovery and reopen Usque manually.
 Daily connections use the installed service without another authorization prompt.
 Service mutations are disabled while the GUI owns an active connection.
 
@@ -214,7 +238,10 @@ state enables both system-wide TUN and system proxy.
 Root-owned locations:
 
 - `/Library/PrivilegedHelperTools/com.usque.agent/`: Agent, pinned Engine, install manifest and control socket.
-- `/Library/Application Support/Usque/Agent/`: recovery and maintenance records, locks.
+- `/Library/Application Support/Usque/Agent/`: recovery and maintenance records, locks, and
+  `agent-panic-v1.jsonl`. launchd discards the daemon's standard error, so each panic appends
+  only the Agent version, thread label and sanitized source location (at most 16 KiB, never
+  the panic message). Uninstall retains it with the other recovery evidence.
 - `/Library/LaunchDaemons/com.usque.agent.plist`: LaunchDaemon definition.
 
 A GUI-independent recovery entry point is included in the installed app:

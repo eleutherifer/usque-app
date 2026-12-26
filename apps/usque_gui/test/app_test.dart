@@ -89,6 +89,7 @@ class FakeEngineClient
     UsqueProfile profile, {
     required String operationId,
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     bool resumeOnly = false,
     String? licenseKey,
     String? teamName,
@@ -109,6 +110,7 @@ class FakeEngineClient
       await provisionIdentity(
         profile,
         method: method,
+        useP384: useP384,
         licenseKey: licenseKey,
         teamName: teamName,
         callbackUri: callbackUri,
@@ -189,6 +191,7 @@ class FakeEngineClient
       );
 
   bool provisioned = false;
+  bool? lastUseP384;
   IdentityProvisioningMethod? lastProvisioningMethod;
   String? lastZeroTrustTeam;
   String? lastZeroTrustCallback;
@@ -343,6 +346,7 @@ class FakeEngineClient
   Future<void> provisionIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -356,6 +360,7 @@ class FakeEngineClient
     }
     provisioned = true;
     lastProvisioningMethod = method;
+    lastUseP384 = useP384;
     lastZeroTrustTeam = teamName;
     lastZeroTrustCallback = callbackUri;
     storedIdentityStatuses = <String, ProfileIdentityStatus>{
@@ -387,6 +392,7 @@ class FakeEngineClient
   Future<ProfileCatalog> createProfileWithIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -406,6 +412,7 @@ class FakeEngineClient
     }
     provisioned = true;
     lastProvisioningMethod = method;
+    lastUseP384 = useP384;
     lastZeroTrustTeam = teamName;
     lastZeroTrustCallback = callbackUri;
     final storedProfile = method == IdentityProvisioningMethod.zeroTrust
@@ -922,10 +929,11 @@ void main() {
 
       await controller.checkForUpdates();
       expect(
-        controller.lastError,
+        controller.updateError,
         controller.strings.get('update_check_failed'),
       );
-      expect(controller.lastError, isNot(contains('release endpoint')));
+      expect(controller.lastError, isNull);
+      expect(controller.updateError, isNot(contains('release endpoint')));
       controller.dispose();
     },
   );
@@ -961,14 +969,14 @@ void main() {
     final downloader = RecordingUpdateDownloader(engine);
     final controller = AppController(engine, updateDownloader: downloader);
     await controller.initialize();
-    const path = 'test-update-cache/usque-v0.4.1-android-arm64-v8a.apk';
+    const path = 'test-update-cache/usque-v0.4.2-android-arm64-v8a.apk';
     controller.updateResult = const UpdateCheckResult(
       available: true,
-      version: 'v0.4.1',
+      version: 'v0.4.2',
       package: UpdatePackage(
-        name: 'usque-v0.4.1-android-arm64-v8a.apk',
+        name: 'usque-v0.4.2-android-arm64-v8a.apk',
         downloadUrl:
-            'https://github.com/GeorgeXie2333/usque-app/releases/download/v0.4.1/usque-v0.4.1-android-arm64-v8a.apk',
+            'https://github.com/GeorgeXie2333/usque-app/releases/download/v0.4.2/usque-v0.4.2-android-arm64-v8a.apk',
         size: 1024,
         sha256:
             'a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5',
@@ -3584,7 +3592,6 @@ void main() {
       'home-tun-switch',
       if (defaultTargetPlatform == TargetPlatform.windows)
         'home-system-proxy-switch',
-      'home-chain-proxy-switch',
       'home-local-proxies',
     ]) {
       expect(find.byKey(ValueKey(key)), findsOneWidget);
@@ -4050,13 +4057,13 @@ void main() {
         addTearDown(controller.dispose);
         controller.updateResult = const UpdateCheckResult(
           available: true,
-          version: 'v0.4.1',
+          version: 'v0.4.2',
           releaseUrl:
-              'https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.4.1',
+              'https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.4.2',
           package: UpdatePackage(
-            name: 'usque-v0.4.1-windows-x64-v2.msi',
+            name: 'usque-v0.4.2-windows-x64-v2.msi',
             downloadUrl:
-                'https://github.com/GeorgeXie2333/usque-app/releases/download/v0.4.1/usque-v0.4.1-windows-x64-v2.msi',
+                'https://github.com/GeorgeXie2333/usque-app/releases/download/v0.4.2/usque-v0.4.2-windows-x64-v2.msi',
             size: 20 * 1024 * 1024,
             sha256:
                 'a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5',
@@ -4074,7 +4081,7 @@ void main() {
         );
 
         await tester.pumpWidget(app());
-        expect(find.text('v0.4.1  •  x64-v2  •  20.0 MiB'), findsOneWidget);
+        expect(find.text('v0.4.2  •  x64-v2  •  20.0 MiB'), findsOneWidget);
         expect(find.byType(LinearProgressIndicator), findsOneWidget);
         expect(find.text('5.0 MiB / 20.0 MiB'), findsOneWidget);
         expect(find.text('Cancel'), findsOneWidget);
@@ -5010,7 +5017,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
       expect(find.text('Waiting to connect'), findsNothing);
       expect(find.byIcon(LucideIcons.mapPinOff), findsNothing);
-      expect(find.text('Singapore'), findsOneWidget);
+      expect(find.textContaining('Singapore'), findsOneWidget);
       expect(find.text('Singapore, Singapore'), findsNothing);
       expect(find.text('1.2.3.4'), findsNothing);
       expect(find.text('2001:db8::1'), findsNothing);

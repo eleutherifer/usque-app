@@ -121,11 +121,22 @@ internal object NetworkQualityFields {
             "return_queue_drop_bytes",
         )
 
-    fun encode(source: JSONObject?): String? {
-        source ?: return null
-        val result = JSONObject(sanitize(source)).toString()
-        return result.takeIf { it.toByteArray(Charsets.UTF_8).size <= MAX_JSON_BYTES }
+    /** Keep the log identity tied to the exact payload admitted to Messenger. */
+    class Encoded private constructor(
+        val json: String,
+        val connectionInstanceId: String?,
+    ) {
+        companion object {
+            fun from(source: JSONObject): Encoded? {
+                val fields = sanitize(source)
+                val json = JSONObject(fields).toString()
+                if (json.toByteArray(Charsets.UTF_8).size > MAX_JSON_BYTES) return null
+                return Encoded(json, fields["connection_instance_id"] as? String)
+            }
+        }
     }
+
+    fun encode(source: JSONObject?): String? = source?.let { Encoded.from(it)?.json }
 
     fun decode(value: String?): Map<String, Any?>? {
         if (value == null || value.length > MAX_JSON_BYTES ||
@@ -153,6 +164,7 @@ internal object NetworkQualityFields {
             "network_quality",
             "encrypted_direct_dns",
             "encrypted_warp_dns",
+            "warp_ipv4_only",
             "quic_migration",
             "automatic_pmtu",
             "l4_tcp",
@@ -162,6 +174,7 @@ internal object NetworkQualityFields {
             "vpn_gate_tcp",
             "vpn_gate_pool_favorites",
             "vpn_gate_epoch_requests",
+            "vpn_gate_country",
             "chain_profile_import",
             "chain_openvpn_udp",
             "chain_wireguard",
@@ -182,11 +195,15 @@ internal object NetworkQualityFields {
             "automatic_endpoints",
             "endpoint_presets",
             "zero_trust_endpoint_editing",
+            "zero_trust_private_network",
+            "mesh_inbound",
+            "exit_region",
             "endpoint_subscriptions",
             "endpoint_subscription_domain_endpoints",
             "endpoint_subscription_probe",
             "endpoint_subscription_connected_tun_probe",
             "warp_config_import",
+            "p384_device_keys",
         ).associateWith {
             source?.opt(it) ==
                 true
@@ -334,9 +351,7 @@ internal object NetworkQualityFields {
         limit: Int,
     ): List<Long?> {
         val array = source.optJSONArray(key) ?: return emptyList()
-        return (0 until minOf(array.length(), limit)).map { index ->
-            number(JSONObject().put("n", array.opt(index)), "n")
-        }
+        return (0 until minOf(array.length(), limit)).map { index -> counter(array.opt(index)) }
     }
 
     /** Native counters saturate at Long.MAX_VALUE before crossing JNI. Reject
@@ -418,8 +433,10 @@ internal object NetworkQualityFields {
     private fun number(
         source: JSONObject?,
         key: String,
-    ): Long? {
-        val value = source?.opt(key) as? Number ?: return null
+    ): Long? = counter(source?.opt(key))
+
+    private fun counter(raw: Any?): Long? {
+        val value = raw as? Number ?: return null
         val floating = value.toDouble()
         if (!floating.isFinite() || floating < 0 || floating % 1.0 != 0.0) return null
         return value.toLong().takeIf { it >= 0 }

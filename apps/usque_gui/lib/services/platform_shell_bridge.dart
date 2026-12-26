@@ -107,6 +107,10 @@ class PlatformShellBridge {
         }
       case 'disconnectAndExit':
         try {
+          if (_controller.supportsTunnelHosting &&
+              _controller.activeTunnelHosts > 0) {
+            await _controller.tunnelHostCommand({'action': 'stop_all'});
+          }
           await _controller.disconnectForExit();
         } on EngineException catch (e) {
           if (e.code != 'MACOS_AGENT_RECOVERY_UNCONFIRMED') rethrow;
@@ -118,6 +122,8 @@ class PlatformShellBridge {
           };
         }
         return const <String, Object>{'cleanup_complete': true};
+      case 'stopTunnelHosts':
+        await _controller.tunnelHostCommand({'action': 'stop_all'});
       case 'toggleTunnel':
         if (_controller.nativeNetworkActionsAllowed) {
           await toggleTunnelShortcut(_controller);
@@ -139,10 +145,13 @@ class PlatformShellBridge {
     final snapshot = _controller.snapshot;
     final strings = _controller.strings;
     final profile = _controller.activeProfile;
-    _notices?.update(
-      snapshot,
-      killSwitchArmed: profile.frontends.tunnel && profile.killSwitch,
-    );
+    if (!_controller.verifyingMacosCleanup) {
+      _notices?.update(
+        snapshot,
+        killSwitchArmed: profile.frontends.tunnel && profile.killSwitch,
+        unexpectedDisconnect: _controller.unexpectedDisconnect,
+      );
+    }
     final connected = _controller.connectionActionDisconnects;
     final status = strings.get(
       ConnectionPresentation.of(snapshot.phase).labelKey,
@@ -152,7 +161,12 @@ class PlatformShellBridge {
     final state = <String, Object>{
       'catalog_id': strings.catalogId,
       'phase': snapshot.phase.name,
-      'status': status,
+      'status': _controller.activeTunnelHosts == 0
+          ? status
+          : '$status · Cloudflare Tunnel × ${_controller.activeTunnelHosts}',
+      'stop_tunnel_hosts': _controller.activeTunnelHosts == 0
+          ? ''
+          : '${strings.get('tunnelStopAll')} (${_controller.activeTunnelHosts})',
       'connected': connected,
       'connection_enabled':
           _controller.initialized &&

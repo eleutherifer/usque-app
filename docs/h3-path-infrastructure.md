@@ -9,6 +9,41 @@ The internal `PRODUCTION_NETWORK_FEATURES.quic_migration` build switch controls 
 advertisement and netstack dispatch. Setting it false retains active socket
 ownership while restoring complete reconnect, without a second socket path.
 
+## Regional WARP admission
+
+The [exit-region setup](WARP_EXIT_REGION.md) temporarily carries the target
+session's datagrams over a helper. Its real protected UDP socket, endpoint and
+generation are established before dialing. Candidates outside the helper's
+address families or WireGuard routes are skipped individually. The helper
+carries QUIC datagrams up to 1200 bytes. After an authenticated CONNECT-IP
+response, a barrier stops relay sends and receives before switching the same
+QUIC connection to the protected socket. This initial rebinding does not
+require an additional path ID. PMTU discovery and the minimum CONNECT-IP
+capacity check run on that socket before the candidate can win.
+The helper and any bootstrap MASQUE session are torn down before the HTTPS
+exit check. Smart gives each source its own temporary path and shares the
+target endpoint lookup and socket budget across concurrent attempts. The
+IPv6 helper's volatile authorization has its own namespace, even when the
+target has the same preset hostname. Only the first region-verified target
+can carry application data, after the other attempts have closed. Its H3
+driver outlives the cancellation of the startup race. Manual mode measures
+the helper once per attempt before rebinding and requires a working WARP
+path afterward, with no country constraint.
+
+The outer QUIC probe measures the path to the WARP peer. A regional IPv6
+return path can lose full-size TCP segments even after that probe succeeds.
+The regional packet pump and its private HTTPS check cap TCP MSS on SYN and
+SYN-ACK to fit a 1120-byte IPv6 packet (1060 bytes of MSS with standard
+headers). This leaves the interface MTU, UDP, IPv4 and ordinary WARP unchanged.
+
+On a physical network change the packet pump suspends application delivery.
+If the platform reports a gap between networks, Usque waits for a usable
+network to settle before attempting migration or spending a helper attempt.
+Delivery resumes only after promotion and a fresh exit check on the current
+network. A failed migration or check triggers full regional setup. A new
+network can supersede a round after the previous helper has shut down.
+Authentication, socket protection and cleanup failures still stop the round.
+
 ## Ownership and resource bounds
 
 - The set has one slot each for active, candidate, and retiring paths: at most
@@ -83,7 +118,40 @@ may release the old transport's transaction-bound sockets. Subsequent proxy
 connections use ordinary host networking and do not query the released Agent
 operation. A failed or incomplete rollback never authorizes this transition.
 
-## Migration transmit barrier
+## Android UDP rebinding
+
+On Android a CONNECT-IP network change can preserve the local UDP port.
+The packet pump suspends application delivery and drains outgoing TUN traffic
+while it waits for a usable network. The H3 actor stops old-path I/O, joins
+the old receiver, discards queued wire packets and outgoing QUIC DATAGRAMs,
+and closes the socket before releasing its lease. It binds a new socket to
+the same local address and port and obtains protection and an exact-generation
+binding for the same peer. The two sockets never share the port.
+
+The kernel can report an unreachable route before Android selects a network
+or finishes updating the VPN underlay. On an established tunnel the actor
+can pause I/O for up to three seconds on route or address loss. Only a
+published generation change allows handover. Without one, the original
+error propagates. Cancellation and any earlier migration deadline take
+precedence.
+
+The local address pair still identifies the active quiche path. The actor
+resets its PMTU and asks quiche to revalidate reachability without allocating
+a candidate or consuming spare connection IDs. A delayed response to an old
+challenge cannot validate the new binding. The actor requires a fresh
+response to a challenge of at least 1200 bytes and checks the generation
+again before publishing success. A newer generation supersedes outstanding
+checks, including any regional exit check, and keeps application traffic
+suspended until the latest checks succeed.
+
+The same local port can recover a previous NAT mapping when returning to a
+network. The upstream NAT can assign a different port, especially after an
+idle interval. Neither the public mapping nor the peer's acceptance of a
+new path is guaranteed. If binding or validation fails, the client
+re-establishes the tunnel with the selected profile. A regional connection
+must repeat helper setup and exit verification.
+
+## Candidate migration transmit barrier
 
 `MigrationTxBarrier` pauses new application DATAGRAM injection only during a
 validation send cycle. Active output must reach quiche `Done` within 50 ms and
@@ -95,7 +163,7 @@ old-path wire output can be sent after that socket becomes retiring. Normal
 wire generation explicitly selects active; only the barrier drive selects
 candidate, and the socket router rejects all retiring sends.
 
-The locked quiche 0.30.1 contract test creates a real pinned-TLS client/server
+The locked quiche 0.30.2 contract test creates a real pinned-TLS client/server
 pair entirely in memory, exchanges spare connection IDs, queues an encoded
 CONNECT-IP HTTP DATAGRAM, drains active, probes candidate, and delivers each
 wire packet to the peer. The application DATAGRAM arrives during active drain;
@@ -114,21 +182,29 @@ requests return `StaleRequest`. Preparation is one actor-polled future, not an
 unbounded task queue. Dropped callers, timeout and supersession cancel that
 future and close the candidate before replying or starting another attempt.
 
-Netstack keeps pumping the old active path while the migration reply is
-pending. Its 100 ms network-generation interval survives busy packet polling.
+Ordinary sessions using separate candidate sockets keep pumping the old
+active path while the migration reply is pending. On Android, an active
+CONNECT-IP tunnel checks the physical generation
+immediately after subscribing and whenever the socket protector signals a
+change. The signal carries no authorization. The pump reads the current
+generation even when several changes arrive together. Platforms without this
+subscription retain the 100 ms check. A closed subscription triggers an
+immediate check and restores that same interval across busy packet polling.
 H2 and a withdrawn outer family immediately use complete reconnect. Missing
 platform family metadata is resolved by exact protected socket preparation
 and QUIC validation; it never permits an unprotected send.
 
-Only an explicit validated event plus `is_path_validated` and a fresh
-generation/connection/lease check permit promotion. In one non-awaiting actor
+For separate candidate sockets, promotion requires an explicit validation
+event, `is_path_validated` and a fresh generation, connection and lease check.
+In one non-awaiting actor
 section, `migrate_source`, the full socket/lease/generation role swap, and PMTU
 invalidation occur together. PMTU is revalidated once. An unexpected mismatch
 between quiche's active path and the socket binding fails the connection rather
 than performing a partial reverse migration.
 
-The old socket remains receive-only for at most two seconds, or until a path
-closed event/new generation removes it. A packet sent before promotion may
+After candidate promotion the old socket remains receive-only for at most
+two seconds. A path closure or a new generation removes it sooner.
+A packet sent before promotion may
 arrive afterward; tests distinguish delayed arrival from a new retiring-path
 send. The latter is always forbidden.
 

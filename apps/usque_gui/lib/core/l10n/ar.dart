@@ -2,6 +2,22 @@
 const Map<String, String> kArCatalog = <String, String>{
   'dns_doh_url': 'عنوان DoH',
   'dns_invalid_doh_url': 'أدخل عنوان HTTPS صالحًا لـ DNS',
+  'zt_mesh_inbound': 'السماح باتصالات WARP-to-WARP الواردة',
+  'zt_mesh_hint':
+      'نطاقات IP الافتراضية في Mesh فقط. ستتم إعادة الاتصال عند التطبيق.',
+  'zt_mesh_warning':
+      'قد تصل أجهزة مؤسستك الأخرى إلى خدمات هذا الجهاز عبر Cloudflare باستخدام TCP وUDP وping. تحقّق أولًا من جدار الحماية وسياسات المؤسسة.',
+  'zt_private_title': 'شبكة Zero Trust الخاصة',
+  'zt_private_help':
+      'لهذا الحساب، أدخل في كل سطر نطاق CIDR خاصًا أو لاحقة نطاق وعنوان IP لخادم DNS خاص. امسح الحقل للتعطيل. لن تُعاد المحاولة عبر DNS عام.',
+  'zt_private_requires':
+      'يلزم تفعيل VPN وCONNECT-IP وKill Switch. يجب أن يمر DNS وDNS الوكيل عبر النفق. أوقف الوكيل المتسلسل.',
+  'zt_mesh_status':
+      'عنوان IP للجهاز · لم يتم التحقق من إمكانية الوصول عبر Cloudflare Mesh',
+  'warp_exit_ip': 'إصدار IP لمخرج WARP',
+  'dual_stack': 'مزدوج (IPv4 وIPv6)',
+  'warp_exit_ip_hint':
+      'ينطبق على مخرج WARP فقط. لا تتغير تفضيلات نقطة الاتصال أو الاتصالات المباشرة أو مخرج الوكيل المتسلسل.',
   'warp_dns_type': 'DNS ‏WARP',
   'warp_dns_bootstrap_optional': 'اختياري',
   'warp_dns_plain': 'DNS عادي',
@@ -10,6 +26,8 @@ const Map<String, String> kArCatalog = <String, String>{
   'warp_dns_invalid_name': 'أدخل اسم الخادم',
   'warp_dns_invalid_path': 'أدخل مسارًا صالحًا',
   'warp_dns_invalid_bootstrap': 'أدخل من 1 إلى 8 عناوين IP',
+  'warp_dns_ipv4_required':
+      'يتطلب وضع IPv4 فقط في WARP عنوان DNS واحدًا على الأقل من نوع IPv4.',
 
   'disable_quic': "تعطيل QUIC",
   'disable_quic_managed': 'يديره الاتصال الحالي تلقائيًا',
@@ -18,6 +36,8 @@ const Map<String, String> kArCatalog = <String, String>{
   'disable_quic_unsupported':
       'حظر QUIC غير متاح حاليًا. أعد تشغيل Usque؛ وإذا ظل غير متاح، فتحقق من وجود تحديثات في الإعدادات.',
   'technical_details': 'التفاصيل التقنية',
+  'diag_skip_unobserved':
+      'لم تتوفر البيانات اللازمة لهذا الفحص في الجلسة الحالية.',
   'diag_skip_disconnected': 'اتصل لتشغيل هذا الفحص.',
   'diag_skip_disabled': 'هذه الميزة متوقفة.',
   'diag_skip_unsupported': 'هذا الفحص غير متاح على هذا الجهاز.',
@@ -39,6 +59,8 @@ const Map<String, String> kArCatalog = <String, String>{
   'tray_connect_profile': 'توصيل الحساب الحالي',
   'tray_disconnect_profile': 'قطع اتصال الحساب الحالي',
   'tray_disconnect_exit': 'قطع الاتصال والخروج',
+  'notice_session_ended':
+      'انقطع الاتصال بعد أن فقد Usque الاتصال بالعملية الخلفية. اضغط على «اتصال» للمحاولة مجددًا.',
   'notice_connection_interrupted': 'انقطع الاتصال. يحاول Usque استعادته.',
   'notice_connection_failed':
       'تعذّر على Usque الحفاظ على الاتصال. افتح Usque لمعرفة التفاصيل.',
@@ -352,7 +374,7 @@ const Map<String, String> kArCatalog = <String, String>{
       'تحقق من مشكلات الاتصال وصدّر السجلات وأدِر البيانات المحلية.',
   'engine_status': 'معلومات الاتصال',
   'version': 'الإصدار',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'السجلات المحلية',
   'export_diagnostics': 'تصدير حزمة التشخيص',
   'diagnostics_saved': 'تم حفظ حزمة التشخيص في',
@@ -455,6 +477,8 @@ const Map<String, String> kArCatalog = <String, String>{
   'diag_summary_passed': 'الفحوصات الناجحة: {count}',
   'diag_summary_warnings': 'التحذيرات: {count}',
   'diag_summary_failed': 'الفحوصات الفاشلة: {count}',
+  'diag_physical_inferred':
+      'استنتج Usque وجود مسار للشبكة من الاتصال الحالي. لم يفحص واجهة الشبكة الفعلية مباشرة. لا يلزم اتخاذ إجراء إذا كان الاتصال يعمل.',
   'diag_summary_skipped': 'الفحوصات المتخطاة: {count}',
   'diag_check_results': 'نتائج الفحص',
   'diag_check_results_empty': 'ابدأ التشخيص لفحص اتصالك.',
@@ -663,4 +687,62 @@ const Map<String, String> kArCatalog = <String, String>{
       "قواعد حظر الإعلانات غير متاحة. تظل الاتصالات والقواعد المخصصة متاحة.",
   "routing_pending": "تُطبق القواعد المنزلة بعد إعادة الاتصال.",
   'routing_current': "الاتصال الحالي",
+  'tunnelIntro':
+      "شارك خدمة محلية أو شبكة خاصة عبر Cloudflare. تتوقف المشاركة عند الخروج من Usque.",
+  'tunnelInstall': "تنزيل موصّل موقّع",
+  'tunnelImport': "استيراد موصّل موقّع",
+  'tunnelPath': "مسار الحزمة المحلية",
+  'tunnelMissing': "لم يتم تنزيل الموصّل بعد",
+  'tunnelHost': "مضيف جديد",
+  'tunnelPrivate': "شبكة خاصة",
+  'tunnelPublic': "موقع ويب عام",
+  'tunnelAccess': "موقع ويب محمي باستخدام Cloudflare Access",
+  'tunnelManaged': "إنشاء موارد Cloudflare مخصصة",
+  'tunnelExisting': "استخدام نفق موجود",
+  'tunnelRules': "قاعدة واحدة في كل سطر · CIDR TCP/UDP منفذ أو نطاق منافذ",
+  'tunnelOrigin': "عنوان IP المحلي والمنفذ",
+  'tunnelTeam': "اسم الفريق",
+  'tunnelEmails':
+      "عناوين البريد الإلكتروني المسموح بها، مفصولة بفواصل إنجليزية",
+  'tunnelEgress': "الاتصال بـ Cloudflare",
+  'tunnelPhysical': "الشبكة الفعلية · المنفذ 7844",
+  'tunnelWarp': "عبر WARP فقط",
+  'tunnelReview': "مراجعة المشاركة",
+  'tunnelConfirm':
+      "لن تتاح إلا الوجهات المحلية المعتمدة. يمكن للأشخاص المخوّلين استخدام هذه الخدمات.",
+  'tunnelWarnPublic':
+      "يمكن لأي شخص على الإنترنت الوصول إلى هذا الموقع دون تسجيل الدخول.",
+  'tunnelWarnPrivate':
+      "قد تتمكن أجهزة أخرى في مؤسستك من الوصول إلى هذه المنافذ. راجع سياسات Gateway.",
+  'tunnelWarnAccess':
+      "يقتصر الوصول على عناوين البريد الإلكتروني المدرجة التي لديها بيانات اعتماد صالحة في Cloudflare Access.",
+  'tunnelCreate': "إنشاء الموارد السحابية",
+  'tunnelRemove': "حذف الموارد السحابية",
+  'tunnelStopAll': "إيقاف كل المشاركات",
+  'tunnelVerifiedAbsent':
+      'تحققت من غياب المورد أعلاه في Cloudflare. امسح سجله إذا لم يظهر في الفحص التالي.',
+  'tunnelRemoveWarn':
+      "هل تريد حذف موارد Cloudflare التي أُنشئت لهذا المضيف؟ إيقاف المشاركة وحده يُبقي هذه الموارد.",
+  'tunnelFailed': "المشاركة غير متاحة. راجع الإعدادات والشبكة.",
+  'tunnelInvalid': 'تحقق من الحقول المطلوبة وتنسيقها.',
+  'tunnelSecret':
+      "يُحفظ في مخزن بيانات اعتماد النظام. اترك الحقل فارغًا لإعادة استخدامه.",
+  'tunnelTemporary': "يُستخدم مرة واحدة ولا يُحفظ.",
+  'tunnelOnline': "الموصّل متصل",
+  'tunnelUnverified': "لم يُتحقق من الوصول الخارجي",
+  'tunnelLocal': "تم الاتصال بالخدمة المحلية",
+  'tunnelRunning': "المشاركات النشطة",
+  'tunnelStopped': "متوقف",
+  'tunnelStart': "بدء المشاركة",
+  'tunnelStop': "إيقاف المشاركة",
+  'tunnelPending': "في انتظار Cloudflare",
+  'tunnelRecovery': "تحتاج الموارد السحابية إلى مراجعة",
+  'tunnelExit': "أبقِ Usque قيد التشغيل في علبة النظام لمواصلة المشاركة.",
+  'tunnelAcknowledge': "أفهم من يمكنه الوصول إلى هذه الخدمة.",
+  'tunnelOffline': "حفظ دون بدء",
+  'tunnelDelete': "حذف المضيف",
+  'tunnelDeleteWarn': "هل تريد إزالة المضيف ورمزه المحفوظ من هذا الجهاز؟",
+  'tunnelAddress': 'اسم المضيف العام',
+  'tunnelName': 'الاسم',
+  'tunnelUnknown': "غير متاح في هذا الإصدار من Usque",
 };

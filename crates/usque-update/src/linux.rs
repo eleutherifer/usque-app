@@ -59,10 +59,21 @@ struct Arguments {
     appimage: Option<PathBuf>,
 }
 
+fn requires_mutable_deployment(args: &Arguments) -> bool {
+    args.install_service
+        || ((args.install || args.run_install)
+            && args.package.as_deref().and_then(Path::extension) == Some("rpm".as_ref()))
+}
+
 pub fn run() -> Result<(), Error> {
     let args = Arguments::parse();
     if args.disable_service && !args.prepare_remove {
         return Err(Error::Arguments);
+    }
+    // An OSTree deployment owns /usr. Keep verification, proxy-only AppImage
+    // replacement and maintenance of an already deployed unit available.
+    if requires_mutable_deployment(&args) && Path::new("/run/ostree-booted").try_exists()? {
+        return Err(Error::OstreeManaged);
     }
     // Verification is read-only. Every privileged mutation first serializes
     // against other helpers and resolves an interrupted file transaction.
@@ -287,8 +298,21 @@ fn root_command(executable: &str, arguments: &[&str]) -> Result<(), Error> {
 }
 
 fn prepare_remove() -> Result<(), Error> {
-    root_command("/usr/bin/systemctl", &["stop", "usque-agent.service"])?;
-    root_command("/usr/lib/usque/usque-agent", &["--recover-state"])
+    recover_service(false, root_command)
+}
+
+fn recover_service(
+    restart: bool,
+    mut run: impl FnMut(&str, &[&str]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    // A package manager may have restarted the old unit after a failed
+    // pre-removal hook. Its live Agent owns the same lock as --recover-state.
+    run("/usr/bin/systemctl", &["stop", "usque-agent.service"])?;
+    run("/usr/lib/usque/usque-agent", &["--recover-state"])?;
+    if restart {
+        run("/usr/bin/systemctl", &["start", "usque-agent.service"])?;
+    }
+    Ok(())
 }
 
 fn lock_maintenance() -> Result<File, Error> {
@@ -331,10 +355,7 @@ impl transaction::Lifecycle for NativeLifecycle {
         )
     }
     fn start_previous(&mut self) -> Result<(), Error> {
-        // An unsuccessful pre-stop recovery must never be hidden by restarting
-        // the service over an unresolved privileged networking journal.
-        root_command("/usr/lib/usque/usque-agent", &["--recover-state"])?;
-        root_command("/usr/bin/systemctl", &["start", "usque-agent.service"])
+        recover_service(true, root_command)
     }
 }
 
@@ -657,6 +678,8 @@ fn finish_appimage_replacement(
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("USQUE_LINUX_OSTREE_MANAGED: deploy the verified RPM with rpm-ostree and reboot")]
+    OstreeManaged,
     #[error("Linux maintenance arguments are invalid")]
     Arguments,
     #[error("Linux maintenance authorization was cancelled or denied; retry when ready")]
@@ -691,6 +714,55 @@ impl Error {
 mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn rollback_stops_a_reactivated_agent_and_only_restarts_after_recovery() {
+        for (restart, fail_at, expected) in [
+            (true, Some("stop"), vec!["stop"]),
+            (
+                true,
+                Some("--recover-state"),
+                vec!["stop", "--recover-state"],
+            ),
+            (false, None, vec!["stop", "--recover-state"]),
+            (true, None, vec!["stop", "--recover-state", "start"]),
+        ] {
+            let mut calls = Vec::new();
+            let result = recover_service(restart, |program, args| {
+                match args {
+                    ["stop" | "start", "usque-agent.service"] => {
+                        assert_eq!(program, "/usr/bin/systemctl");
+                    }
+                    ["--recover-state"] => assert_eq!(program, "/usr/lib/usque/usque-agent"),
+                    _ => panic!("unexpected service operation"),
+                }
+                calls.push(args[0].to_owned());
+                if Some(args[0]) == fail_at {
+                    return Err(Error::Maintenance);
+                }
+                Ok(())
+            });
+            assert_eq!(calls, expected);
+            assert_eq!(result.is_err(), fail_at.is_some());
+        }
+    }
+
+    #[test]
+    fn ostree_blocks_both_rpm_install_entry_points_and_appimage_service_writes() {
+        for (operation, package, blocked) in [
+            ("--install-service", "none", true),
+            ("--install", "usque.rpm", true),
+            ("--run-install", "usque.rpm", true),
+            ("--verify-only", "usque.rpm", false),
+            ("--install", "usque.AppImage", false),
+            ("--repair-service", "none", false),
+            ("--prepare-remove", "none", false),
+        ] {
+            let args =
+                Arguments::try_parse_from(["update", operation, "--package", package]).unwrap();
+            assert_eq!(requires_mutable_deployment(&args), blocked);
+        }
+    }
 
     #[test]
     fn staging_rejects_symlinks_and_tampering_without_touching_destination() {

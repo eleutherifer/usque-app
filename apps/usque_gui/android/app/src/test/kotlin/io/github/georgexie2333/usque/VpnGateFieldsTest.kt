@@ -10,6 +10,71 @@ import org.junit.Test
 
 class VpnGateFieldsTest {
     @Test
+    fun regionCountsSurviveTheDirectoryBridgeWithoutExtraMetadata() {
+        val country =
+            JSONObject()
+                .put("country_code", "US")
+                .put("server_count", 179)
+                .put("verified_count", 26)
+                .put("private_key", "hidden")
+        val wire =
+            VpnGateFields.directory(
+                JSONObject()
+                    .put("servers", JSONArray())
+                    .put("region_ipv6_available", true)
+                    .put("countries", JSONArray().put(country))
+                    .toString(),
+            )
+        val summary = (wire["countries"] as List<*>).single() as Map<*, *>
+        assertEquals("US", summary["country_code"])
+        assertEquals(179, summary["server_count"])
+        assertEquals(26, summary["verified_count"])
+        assertEquals(true, wire["region_ipv6_available"])
+        assertFalse(wire.toString().contains("hidden"))
+    }
+
+    @Test
+    fun waitingForFinalNetworkPublishesOnlyProgressAndNeverReadiness() {
+        val gate =
+            JSONObject()
+                .put("current_profile", JSONObject().put("name", "private"))
+                .put("network", JSONObject().put("ipv4", "10.8.0.2"))
+                .put("failure_source", "warp")
+        val snapshot = JSONObject().put("phase", "preparing").put("vpn_gate", gate)
+        for ((stage, warp) in listOf(
+            "connecting_warp" to "connecting",
+            "connecting_server" to "connected",
+            "negotiating" to "connected",
+            "reconnecting" to "reconnecting",
+            "reconnecting" to "connected",
+            "configuring_network" to "connected",
+        )) {
+            gate.put("stage", stage).put("warp_stage", warp)
+            val progress = JSONObject(requireNotNull(VpnGateFields.startupProgress(snapshot)))
+            assertEquals(2, progress.length())
+            assertEquals(stage, progress.getString("stage"))
+            assertEquals(warp, progress.getString("warp_stage"))
+        }
+        gate.put("attempt_count", 2).put("candidate_count", 8)
+        val counted = JSONObject(requireNotNull(VpnGateFields.startupProgress(snapshot)))
+        assertEquals(4, counted.length())
+        assertEquals(2, counted.getInt("attempt_count"))
+        assertEquals(8, counted.getInt("candidate_count"))
+        for ((attempt, total) in listOf(0 to 8, 9 to 8, 1 to 65, "private" to "private")) {
+            gate.put("attempt_count", attempt).put("candidate_count", total)
+            assertEquals(2, JSONObject(requireNotNull(VpnGateFields.startupProgress(snapshot))).length())
+        }
+        for (stage in listOf("connected", "disabled", "error", "private")) {
+            gate.put("stage", stage)
+            assertNull(VpnGateFields.startupProgress(snapshot))
+        }
+        gate.put("stage", "negotiating").put("warp_stage", "private")
+        assertNull(VpnGateFields.startupProgress(snapshot))
+        gate.put("warp_stage", "connected")
+        assertNull(VpnGateFields.startupProgress(snapshot.put("phase", "error")))
+    }
+
+    @Test
     fun stoppedFailureCannotKeepThePreviousWarpConnectionOrAssignmentVisible() {
         val source =
             JSONObject()
@@ -17,15 +82,28 @@ class VpnGateFieldsTest {
                 .put("warp_stage", "connected")
                 .put("generation", 19)
                 .put("failure", "authentication")
+                .put("failure_source", "proxy_node")
                 .put("current_server", JSONObject().put("id", "saved-node"))
                 .put("network", JSONObject().put("ipv4", "10.8.0.2"))
         val stopped = VpnGateFields.decodeStatus(VpnGateFields.stoppedStatus(source))!!
         assertEquals("error", stopped["stage"])
         assertEquals("disconnected", stopped["warp_stage"])
         assertEquals("authentication", stopped["failure"])
+        assertEquals("proxy_node", stopped["failure_source"])
         assertEquals("saved-node", (stopped["current_server"] as Map<*, *>)["id"])
         assertNull(stopped["network"])
         assertNull(VpnGateFields.stoppedStatus(JSONObject().put("stage", "disabled")))
+        for (value in listOf("hidden", JSONObject().put("secret", "hidden"))) {
+            assertFalse(VpnGateFields.status(source.put("failure_source", value))!!.containsKey("failure_source"))
+        }
+    }
+
+    @Test
+    fun countryFailuresReachTheInterface() {
+        for (reason in listOf("no_nodes", "directory_unavailable", "unreachable")) {
+            assertEquals(reason, VpnGateFields.status(JSONObject().put("failure", reason))!!["failure"])
+        }
+        assertNull(VpnGateFields.status(JSONObject().put("failure", "private"))!!["failure"])
     }
 
     @Test

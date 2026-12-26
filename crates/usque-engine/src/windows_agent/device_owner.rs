@@ -20,6 +20,20 @@ struct HeldDevice {
 }
 
 impl WindowsDeviceOwner {
+    /// An application may only borrow this connection's existing device.
+    /// Never acquire a replacement as a side effect of a settings request.
+    pub(super) async fn current(
+        &self,
+        client: &WindowsAgentClient,
+    ) -> Option<agent_v1::DeviceLease> {
+        let state = self.state.lock().await;
+        let held = state.held.as_ref()?;
+        let mut byte = [0];
+        (!state.closed && held.client.pipe_name==client.pipe_name &&
+            matches!(held.pipe.try_read(&mut byte),Err(error) if error.kind()==io::ErrorKind::WouldBlock))
+            .then(||held.grant.clone())
+    }
+
     pub(super) async fn acquire(
         &self,
         client: &WindowsAgentClient,
@@ -114,13 +128,19 @@ impl WindowsDeviceOwner {
     }
 }
 
-fn require_connection_clean(state: &AgentState) -> Result<(), WindowsVpnError> {
+pub(super) fn require_connection_clean(state: &AgentState) -> Result<(), WindowsVpnError> {
     if state.phase == agent_v1::AgentPhase::Clean as i32
         && !state.packet_session_active
         && !state.kill_switch_active
         && !state.system_proxy_active
         && state.operation_id.is_empty()
         && state.profile_id.is_empty()
+        && state.plan.is_none()
+        && replacement::pending_replacement(state)?.is_none()
+        && !state
+            .replacement
+            .as_ref()
+            .is_some_and(|guard| guard.guard_active)
     {
         Ok(())
     } else {

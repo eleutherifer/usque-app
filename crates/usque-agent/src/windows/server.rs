@@ -17,7 +17,7 @@ use bytes::BytesMut;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{NamedPipeServer, ServerOptions},
-    sync::{Mutex, Notify},
+    sync::{Mutex, Notify, watch},
 };
 use tracing::{info, warn};
 use usque_ipc::{
@@ -58,6 +58,10 @@ use crate::{
 };
 
 pub const AGENT_PIPE_NAME: &str = r"\\.\pipe\io.github.georgexie2333.usque.agent.v1";
+#[cfg(test)]
+use crate::coordinator::PersistentPolicy;
+pub(super) mod application;
+mod restricted;
 const MAX_AGENT_FRAME_BYTES: usize = 64 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
@@ -84,7 +88,7 @@ pub struct AgentService<Backend> {
     start_mode: Arc<dyn ServiceStartModeController>,
     mutation_gate: Mutex<()>,
     activity: Arc<ActivityTracker>,
-    direct_egress: Mutex<DirectEgressRegistry>,
+    direct_egress: Arc<Mutex<DirectEgressRegistry>>,
     physical_generation: Mutex<PhysicalGenerationState>,
     automatic_recovery: Mutex<AutomaticRecoveryRuntime>,
     automatic_recovery_notify: Notify,
@@ -152,16 +156,43 @@ const MAX_AUTOMATIC_ENDPOINT_LEASES: usize = 4 * usque_core::MAX_MASQUE_CONNECTI
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum EgressPurpose {
     Generic,
+    Application(Uuid),
     AutomaticMasque,
     PresetDns,
     PresetMasque,
     HostnameDns,
     HostnameMasque,
     EndpointProbe,
+    RegionHelper,
+    RegionDns,
+    TunnelEdge(SocketAddr),
+    TunnelOrigin(SocketAddr),
 }
 
 impl EgressPurpose {
-    fn from_proto(value: i32) -> Result<Self, ServiceError> {
+    fn from_proto(value: i32, source: &str) -> Result<Self, ServiceError> {
+        if matches!(value, 7 | 8) {
+            let local: SocketAddr = source
+                .parse()
+                .map_err(|_| ServiceError::DirectEgressTarget)?;
+            if local.port() == 0
+                || local.ip().is_unspecified()
+                || local.ip().is_multicast()
+                || local.ip().is_loopback()
+                || local.to_string() != source
+                || local != SocketAddr::new(local.ip(), local.port())
+            {
+                return Err(ServiceError::DirectEgressTarget);
+            }
+            return Ok(if value == 7 {
+                Self::TunnelEdge(local)
+            } else {
+                Self::TunnelOrigin(local)
+            });
+        }
+        if !source.is_empty() {
+            return Err(ServiceError::DirectEgressTarget);
+        }
         match value {
             0 => Ok(Self::Generic),
             1 => Ok(Self::AutomaticMasque),
@@ -170,7 +201,16 @@ impl EgressPurpose {
             4 => Ok(Self::HostnameDns),
             5 => Ok(Self::HostnameMasque),
             6 => Ok(Self::EndpointProbe),
+            9 => Ok(Self::RegionHelper),
+            10 => Ok(Self::RegionDns),
             _ => Err(ServiceError::DirectEgressTarget),
+        }
+    }
+
+    fn tunnel_local(self) -> Option<SocketAddr> {
+        match self {
+            Self::TunnelEdge(local) | Self::TunnelOrigin(local) => Some(local),
+            _ => None,
         }
     }
 
@@ -182,6 +222,87 @@ impl EgressPurpose {
 struct DirectEgressEntry {
     references: usize,
     _permit: Option<wfp::DynamicPermit>,
+    // Only this registry entry owns the sender. Removing the entry closes
+    // every matching connection, including idle sockets with no pending RPC.
+    lifetime: watch::Sender<()>,
+}
+
+impl DirectEgressEntry {
+    fn new(references: usize, permit: Option<wfp::DynamicPermit>) -> Self {
+        Self {
+            references,
+            _permit: permit,
+            lifetime: watch::channel(()).0,
+        }
+    }
+
+    fn observe(&self, key: DirectEgressKey) -> PipeEgress {
+        PipeEgress::Direct {
+            key,
+            lifetime: self.lifetime.subscribe(),
+        }
+    }
+}
+
+enum PipeEgress {
+    // Probe lifetime and reference accounting belong to the probe lease.
+    Probe,
+    Direct {
+        key: DirectEgressKey,
+        lifetime: watch::Receiver<()>,
+    },
+}
+
+/// Invalidation closes the pipe. Never put unsolicited bytes onto the RPC
+/// stream. A stale response cannot win a race against an already retired entry.
+async fn while_egress_live<T>(
+    lease: &mut Option<PipeEgress>,
+    operation: impl Future<Output = io::Result<T>>,
+) -> io::Result<Option<T>> {
+    let Some(PipeEgress::Direct { lifetime, .. }) = lease else {
+        return operation.await.map(Some);
+    };
+    tokio::select! {
+        biased;
+        _ = lifetime.changed() => Ok(None),
+        result = operation => match lifetime.has_changed() {
+            Ok(false) => result.map(Some),
+            _ => Ok(None),
+        },
+    }
+}
+
+/// Only the final nonblocking write is serialized with permit removal.
+/// Never hold the registry across pipe backpressure or an await.
+async fn write_lease_response(
+    registry: &Mutex<DirectEgressRegistry>,
+    pipe: &mut NamedPipeServer,
+    lease: &mut Option<PipeEgress>,
+    mut bytes: &[u8],
+) -> io::Result<bool> {
+    if !matches!(lease, Some(PipeEgress::Direct { .. })) {
+        pipe.write_all(bytes).await?;
+        return Ok(true);
+    }
+    while !bytes.is_empty() {
+        if while_egress_live(lease, pipe.writable()).await?.is_none() {
+            return Ok(false);
+        }
+        let registry = registry.lock().await;
+        let Some(PipeEgress::Direct { key, lifetime }) = lease else {
+            return Ok(false);
+        };
+        if !registry.owns_pipe(key, lifetime) {
+            return Ok(false);
+        }
+        match pipe.try_write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 struct ActiveProbeLease {
@@ -206,6 +327,7 @@ impl ActiveProbeLease {
 struct DirectEgressRegistry {
     entries: HashMap<DirectEgressKey, DirectEgressEntry>,
     preset_candidates: HashMap<Uuid, PresetCandidates>,
+    region_candidates: HashMap<Uuid, PresetCandidates>,
     hostname_candidates: HashMap<Uuid, HostnameCandidates>,
     probe_leases: HashMap<Uuid, ActiveProbeLease>,
     next_probe_lease_id: u64,
@@ -308,10 +430,36 @@ impl DirectEgressRegistry {
             .retain(|key, _| key.network_generation >= generation);
         self.preset_candidates
             .retain(|_, value| value.generation >= generation);
+        self.region_candidates
+            .retain(|_, value| value.generation >= generation);
         self.hostname_candidates
             .retain(|_, value| value.generation >= generation);
         self.probe_leases
             .retain(|_, value| value.generation >= generation);
+    }
+
+    fn can_stage_device(&self) -> bool {
+        self.entries.is_empty()
+            && self.probe_leases.is_empty()
+            && self.preset_candidates.is_empty()
+            && self.region_candidates.is_empty()
+            && self.hostname_candidates.is_empty()
+    }
+
+    fn owns_pipe(&self, key: &DirectEgressKey, lifetime: &watch::Receiver<()>) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.lifetime.subscribe().same_channel(lifetime))
+    }
+
+    fn release_pipe(&mut self, lease: PipeEgress) {
+        // A receipt is for this exact installation. A clear followed by
+        // re-acquisition can reuse every field in the logical key.
+        if let PipeEgress::Direct { key, lifetime } = lease
+            && self.owns_pipe(&key, &lifetime)
+        {
+            self.release(key);
+        }
     }
 
     fn release(&mut self, key: DirectEgressKey) {
@@ -427,7 +575,7 @@ where
             start_mode,
             mutation_gate: Mutex::new(()),
             activity: Arc::new(ActivityTracker::default()),
-            direct_egress: Mutex::new(DirectEgressRegistry::default()),
+            direct_egress: Arc::new(Mutex::new(DirectEgressRegistry::default())),
             physical_generation: Mutex::new(PhysicalGenerationState::default()),
             automatic_recovery: Mutex::new(AutomaticRecoveryRuntime::default()),
             automatic_recovery_notify: Notify::new(),
@@ -540,6 +688,13 @@ where
         state.recovery_diagnostics = Some(Box::new(
             self.coordinator.inspect_recovery_diagnostics().await,
         ));
+        state.actual_wfp_state = self
+            .coordinator
+            .diagnostic_policy(&journal)
+            .await
+            .to_owned();
+        state.pending_cleanup |= self.coordinator.policy_unconfirmed()
+            || matches!(state.actual_wfp_state.as_str(), "residual" | "disabled");
         state
     }
 
@@ -952,21 +1107,18 @@ where
     ) -> Result<agent_v1::PhysicalNetworkInfo, ServiceError> {
         let journal = self.state().await;
         let plan = validate_direct_context(&journal, operation_id, caller, false)?;
-        let (tunnel_luid, owned_bypasses) = physical_route_context(&journal)?;
+        let (managed, owned_bypasses) = physical_route_context(&journal)?;
         // Serialize observation with generation assignment. Native reads do
         // not await, so an older observation cannot overtake a newer one.
         let mut state = self.physical_generation.lock().await;
         let mut selected = BTreeMap::<u64, network::PhysicalInterfaceInfo>::new();
         for endpoint in &plan.endpoint_candidates {
-            let interface = match network::current_physical_interface(
-                *endpoint,
-                tunnel_luid,
-                &owned_bypasses,
-            ) {
-                Ok(interface) => interface,
-                Err(network::NetworkError::NoReachableEndpoint) => continue,
-                Err(error) => return Err(ServiceError::PhysicalNetwork(error.to_string())),
-            };
+            let interface =
+                match network::current_physical_interface(*endpoint, managed, &owned_bypasses) {
+                    Ok(interface) => interface,
+                    Err(network::NetworkError::NoReachableEndpoint) => continue,
+                    Err(error) => return Err(ServiceError::PhysicalNetwork(error.to_string())),
+                };
             if let Some(existing) = selected.get_mut(&interface.interface_luid) {
                 if existing.interface_index != interface.interface_index
                     || existing.dns_servers != interface.dns_servers
@@ -986,7 +1138,7 @@ where
         if interfaces.is_empty() {
             return Err(ServiceError::PhysicalNetworkOffline);
         }
-        let fingerprint = physical_network_fingerprint(&interfaces);
+        let fingerprint = physical_network_fingerprint(operation_id, managed, &interfaces);
         let changed = state.fingerprint.is_some_and(|value| value != fingerprint);
         if state.fingerprint != Some(fingerprint) {
             state.fingerprint = Some(fingerprint);
@@ -1034,7 +1186,7 @@ where
         expected_generation: u64,
         purpose: EgressPurpose,
         caller: &AuthenticatedCaller,
-    ) -> Result<(agent_v1::DirectEgressLease, DirectEgressKey), ServiceError> {
+    ) -> Result<(agent_v1::DirectEgressLease, PipeEgress), ServiceError> {
         let _gate = self.mutation_gate.lock().await;
         if self.stopping.load(Ordering::Acquire) {
             return Err(ServiceError::Lifecycle(AgentLifecycleError::ShuttingDown));
@@ -1048,6 +1200,17 @@ where
         }
         let journal = self.state().await;
         let plan = validate_direct_context(&journal, operation_id, caller, true)?;
+        if let EgressPurpose::Application(id) = purpose {
+            if !self.capabilities.windows_application_ingress
+                || !self.coordinator.application_live(id)
+                || !application::authorized(&journal, id, expected_generation)
+            {
+                return Err(ServiceError::DirectEgressNotReady);
+            }
+            if !usque_platform::app_ingress::eligible_target(remote) {
+                return Err(ServiceError::DirectEgressTarget);
+            }
+        }
         if journal.replacement_pending()
             && !matches!(
                 purpose,
@@ -1056,6 +1219,8 @@ where
                     | EgressPurpose::PresetMasque
                     | EgressPurpose::HostnameDns
                     | EgressPurpose::HostnameMasque
+                    | EgressPurpose::RegionHelper
+                    | EgressPurpose::RegionDns
             )
             && !wfp::is_bootstrap_endpoint(plan, remote, protocol)
         {
@@ -1064,8 +1229,35 @@ where
         if purpose == EgressPurpose::AutomaticMasque {
             validate_automatic_endpoint_egress(&journal, remote, protocol, expected_generation)?;
         }
-        let physical = self.physical_network_info(operation_id, caller).await?;
+        let mut physical = self.physical_network_info(operation_id, caller).await?;
         validate_expected_generation(expected_generation, physical.generation)?;
+        if let Some(local) = purpose.tunnel_local() {
+            if journal.phase != RecoveryPhase::Active
+                || journal.replacement_pending()
+                || expected_generation == 0
+            {
+                return Err(ServiceError::DirectEgressNotReady);
+            }
+            if matches!(purpose, EgressPurpose::TunnelEdge(_)) {
+                if !usque_platform::tunnel_edges().contains(&remote) {
+                    return Err(ServiceError::DirectEgressTarget);
+                }
+                physical.interfaces.retain(|iface| {
+                    usque_platform::tunnel::physical_source(iface.interface_index, remote).ok()
+                        == Some(local.ip())
+                });
+            } else {
+                let link = usque_platform::tunnel::links()
+                    .and_then(|links| usque_platform::tunnel::lan_path(&links, remote))
+                    .map_err(|_| ServiceError::DirectEgressTarget)?;
+                if link.address == remote.ip() || link.address != local.ip() {
+                    return Err(ServiceError::DirectEgressTarget);
+                }
+                physical
+                    .interfaces
+                    .retain(|iface| iface.interface_index == link.index);
+            }
+        }
         if matches!(
             purpose,
             EgressPurpose::PresetDns | EgressPurpose::PresetMasque
@@ -1119,6 +1311,52 @@ where
         // A lease target on port 53 is a MASQUE endpoint, not a DNS lookup.
         let mut probe_lease_id = 0;
         let mut is_dns_lookup = purpose.is_dns();
+        if matches!(
+            purpose,
+            EgressPurpose::RegionHelper | EgressPurpose::RegionDns
+        ) {
+            if expected_generation == 0
+                || !journal.steps.iter().any(|step| {
+                    step.kind == MutationKind::WfpMetadata && step.state == MutationState::Applied
+                })
+            {
+                return Err(ServiceError::DirectEgressNotReady);
+            }
+            if purpose == EgressPurpose::RegionDns {
+                let physical_dns = physical.interfaces.iter().any(|iface| {
+                    iface
+                        .dns_servers
+                        .iter()
+                        .any(|s| s.parse::<std::net::IpAddr>().ok() == Some(remote.ip()))
+                });
+                if !plan.permits_region_dns(remote, protocol.into(), physical_dns) {
+                    return Err(ServiceError::DirectEgressTarget);
+                }
+                is_dns_lookup = plan
+                    .region_helper
+                    .as_ref()
+                    .is_some_and(|p| p.encrypted_dns.is_empty());
+            } else if let Some(policy) = plan.region_preset() {
+                let registry = self.direct_egress.lock().await;
+                if !registry
+                    .region_candidates
+                    .get(&operation_id)
+                    .is_some_and(|set| set.permits(&policy, remote, protocol, expected_generation))
+                {
+                    return Err(ServiceError::DirectEgressTarget);
+                }
+            } else if ValidatedTunnelPlan::region_helper_lan(remote.ip()) {
+                let link = usque_platform::tunnel::links()
+                    .and_then(|links| usque_platform::tunnel::lan_path(&links, remote))
+                    .map_err(|_| ServiceError::DirectEgressTarget)?;
+                if link.address == remote.ip() {
+                    return Err(ServiceError::DirectEgressTarget);
+                }
+                physical
+                    .interfaces
+                    .retain(|iface| iface.interface_index == link.index);
+            }
+        }
         if purpose == EgressPurpose::EndpointProbe {
             if journal.phase != RecoveryPhase::Active || journal.replacement_pending() {
                 return Err(ServiceError::DirectEgressNotReady);
@@ -1143,17 +1381,23 @@ where
             is_dns_lookup = remote.port() == 53 && !lease.targets.contains(&(remote, protocol));
             probe_lease_id = lease.lease_id;
         }
-        let interface =
-            select_direct_egress_interface_for(&physical, remote, is_dns_lookup, |interface| {
-                let (tunnel_luid, _) = physical_route_context(&journal)?;
+        let managed = network::ManagedInterfaces::from_journal(&journal)
+            .map_err(|_| ServiceError::DirectEgressState)?;
+        let interface = select_direct_egress_interface_for(
+            &physical,
+            managed,
+            remote,
+            is_dns_lookup,
+            |interface| {
                 network::physical_dns_route_available(
                     remote,
                     interface.interface_luid,
                     interface.interface_index,
-                    tunnel_luid,
+                    managed,
                 )
                 .map_err(|error| ServiceError::PhysicalNetwork(error.to_string()))
-            })?;
+            },
+        )?;
         let interface_luid = interface.interface_luid;
         let key = DirectEgressKey {
             operation_id,
@@ -1179,11 +1423,10 @@ where
         {
             return Err(ServiceError::DirectEgressNotReady);
         }
-        if let Some(existing) = registry.entries.get_mut(&key) {
-            existing.references = existing
-                .references
-                .checked_add(1)
-                .ok_or(ServiceError::DirectEgressLimit)?;
+        // Install into a local value first. Cancellation while awaiting the
+        // final generation check must not leak an unpublished reference.
+        let pending = if registry.entries.contains_key(&key) {
+            None
         } else {
             if !registry.has_capacity(key) {
                 return Err(ServiceError::DirectEgressLimit);
@@ -1208,29 +1451,45 @@ where
                             protocol,
                             interface_luid,
                             &caller.executable_path,
+                            purpose.tunnel_local(),
                         )
                     })
                     .map_err(ServiceError::DirectEgress)
                 },
             )?;
-            registry.entries.insert(
-                key,
-                DirectEgressEntry {
-                    references: 1,
-                    _permit: permit,
-                },
-            );
-        }
-        if self.physical_generation.lock().await.generation != physical.generation {
-            registry.release(key);
-            return Err(ServiceError::StaleGeneration);
-        }
-        // The lease owns probe references; the pipe never releases them.
-        if purpose == EgressPurpose::EndpointProbe
-            && let Some(lease) = registry.probe_leases.get_mut(&operation_id)
+            Some(DirectEgressEntry::new(1, permit))
+        };
+        let physical_state = self.physical_generation.lock().await;
+        validate_expected_generation(physical.generation, physical_state.generation)?;
+        if let EgressPurpose::Application(id) = purpose
+            && !self.coordinator.application_live(id)
         {
-            lease.egress_keys.push(key);
+            return Err(ServiceError::DirectEgressNotReady);
         }
+        let entry = if let Some(pending) = pending {
+            registry.entries.entry(key).or_insert(pending)
+        } else {
+            let existing = registry
+                .entries
+                .get_mut(&key)
+                .ok_or(ServiceError::DirectEgressState)?;
+            existing.references = existing
+                .references
+                .checked_add(1)
+                .ok_or(ServiceError::DirectEgressLimit)?;
+            existing
+        };
+        // The lease owns probe references; the pipe never releases them.
+        let receipt = if purpose == EgressPurpose::EndpointProbe {
+            let Some(lease) = registry.probe_leases.get_mut(&operation_id) else {
+                registry.release(key);
+                return Err(ServiceError::DirectEgressNotReady);
+            };
+            lease.egress_keys.push(key);
+            PipeEgress::Probe
+        } else {
+            entry.observe(key)
+        };
         Ok((
             agent_v1::DirectEgressLease {
                 interface_luid,
@@ -1239,13 +1498,17 @@ where
                 protocol: u32::from(protocol),
                 network_generation: physical.generation,
                 linux_lease_id: 0,
+                tunnel_local_endpoint: purpose
+                    .tunnel_local()
+                    .map(|a| a.to_string())
+                    .unwrap_or_default(),
             },
-            key,
+            receipt,
         ))
     }
 
-    async fn release_direct_egress(&self, key: DirectEgressKey) {
-        self.direct_egress.lock().await.release(key);
+    async fn release_direct_egress(&self, receipt: PipeEgress) {
+        self.direct_egress.lock().await.release_pipe(receipt);
     }
 
     /// Periodic TTL enforcement independent of further probe RPCs.
@@ -1287,6 +1550,7 @@ where
         registry.clear_probe_leases();
         registry.entries.clear();
         registry.preset_candidates.clear();
+        registry.region_candidates.clear();
         registry.hostname_candidates.clear();
     }
 
@@ -1313,7 +1577,16 @@ where
         )?;
         // Updating admission does not revoke independently owned live socket
         // leases. They close with their sockets; only new leases use this set.
-        registry.preset_candidates.insert(
+        let batches = if request.region_helper {
+            &mut registry.region_candidates
+        } else {
+            &mut registry.preset_candidates
+        };
+        if request.region_helper && endpoints.is_empty() {
+            batches.remove(&operation_id);
+            return Ok(());
+        }
+        batches.insert(
             operation_id,
             PresetCandidates {
                 generation: request.expected_generation,
@@ -1500,18 +1773,16 @@ where
         lease_epoch: u64,
     ) -> Result<bool, AgentLifecycleError> {
         let _activity = self.activity.begin(ActivityKind::Background);
-        let recovered = self
-            .mutate(MutationPolicy::Cleanup, move |coordinator| async move {
-                coordinator
-                    .recover_orphaned_tunnel(operation_id, lease_epoch)
-                    .await
-            })
-            .await?;
-        // An orphaned session leaves no Engine to release its probe leases.
-        if recovered {
-            self.clear_probe_leases().await;
-        }
-        Ok(recovered)
+        self.mutate(MutationPolicy::Cleanup, |coordinator| async move {
+            coordinator
+                .recover_orphaned_tunnel_with_egress(
+                    operation_id,
+                    lease_epoch,
+                    self.clear_direct_egress(),
+                )
+                .await
+        })
+        .await
     }
 
     pub async fn synchronize_start_mode(&self) {
@@ -1535,6 +1806,12 @@ where
         }
         match policy {
             MutationPolicy::Forward => {
+                // Arming auto-start can itself enable a service-bound policy on
+                // the next boot. Inspect idle state before changing SCM, even
+                // for a request which skipped the Engine's normal preflight.
+                if self.coordinator.state().await.phase == RecoveryPhase::Clean {
+                    self.coordinator.confirm_idle_policy().await?;
+                }
                 if let Err(error) = self
                     .start_mode
                     .ensure_start_mode(ServiceStartMode::Auto)
@@ -1556,9 +1833,17 @@ where
                 }
             }
         }
+        let before = self.coordinator.restricted_snapshot().await;
         let result = action(Arc::clone(&self.coordinator))
             .await
             .map_err(AgentLifecycleError::Coordinator);
+        // The packet or tunnel owner can retire B without the staging
+        // worker. A later failure in the same mutation must not preserve
+        // the old authorizations. A late no-op cannot revoke a successor.
+        if self.coordinator.restricted_snapshot().await != before {
+            self.physical_generation.lock().await.fingerprint = None;
+            self.clear_direct_egress().await;
+        }
         self.reconcile_start_mode_locked().await;
         self.reconcile_automatic_recovery_state().await;
         if self.coordinator.device_retirement_retry_pending() {
@@ -1569,6 +1854,11 @@ where
 
     async fn reconcile_start_mode_locked(&self) {
         let state = self.coordinator.state().await;
+        if state.phase == RecoveryPhase::Clean && self.coordinator.policy_unconfirmed() {
+            // No owner exists to authorize recovery. Neither disarm a service
+            // already set to Auto nor re-enable a disabled policy on next boot.
+            return;
+        }
         let desired = desired_start_mode(state.phase);
         let mut error = match self.start_mode.ensure_start_mode(desired).await {
             Ok(()) => return,
@@ -1593,7 +1883,22 @@ where
         self.activity.begin(ActivityKind::Connection)
     }
 
+    #[cfg(test)]
     async fn handle(&self, request: AgentRequest, caller: &AuthenticatedCaller) -> AgentResponse {
+        let mut lease = None;
+        let response = self.handle_on_pipe(request, caller, &mut lease).await;
+        if let Some(lease) = lease {
+            self.release_direct_egress(lease).await;
+        }
+        response
+    }
+
+    async fn handle_on_pipe(
+        &self,
+        request: AgentRequest,
+        caller: &AuthenticatedCaller,
+        lease: &mut Option<PipeEgress>,
+    ) -> AgentResponse {
         if self.stopping.load(Ordering::Acquire) {
             return error_response(
                 request.request_id,
@@ -1602,6 +1907,18 @@ where
         }
         if let Err(error) = validate_request_envelope(&request) {
             return error_response(request.request_id, error);
+        }
+        if let Some(PipeEgress::Direct { key, .. }) = lease
+            && !matches!(
+                &request.payload,
+                Some(agent_request::Payload::GetPhysicalNetworkInfo(query))
+                    if Uuid::parse_str(query.operation_id.trim()).ok() == Some(key.operation_id)
+            )
+        {
+            return error_response(
+                request.request_id,
+                ServiceError::DirectEgressLeaseAlreadyAcquired,
+            );
         }
         let replay_key = ReplayKey {
             sid: caller.user_sid.clone(),
@@ -1612,9 +1929,12 @@ where
             request.payload.as_ref(),
             Some(
                 agent_request::Payload::AcquireDirectEgress(_)
+                    | agent_request::Payload::ApplicationEgress(_)
+                    | agent_request::Payload::ApplicationIngress(_)
                     | agent_request::Payload::AcquireDeviceLease(_)
                     | agent_request::Payload::ReleaseDeviceLease(_)
                     | agent_request::Payload::SetHostnameEndpointCandidates(_)
+                    | agent_request::Payload::SetWindowsLanBlocks(_)
                     | agent_request::Payload::AcquireEndpointProbeLease(_)
                     | agent_request::Payload::ReleaseEndpointProbeLease(_)
             )
@@ -1631,7 +1951,7 @@ where
         }
 
         let request_for_cache = request.clone();
-        let response = match self.dispatch(request, caller).await {
+        let response = match self.dispatch(request, caller, lease).await {
             Ok(response) => response,
             Err((request_id, error)) => error_response(request_id, error),
         };
@@ -1651,6 +1971,7 @@ where
         &self,
         request: AgentRequest,
         caller: &AuthenticatedCaller,
+        egress: &mut Option<PipeEgress>,
     ) -> Result<AgentResponse, (String, ServiceError)> {
         let request_id = request.request_id;
         let payload = request
@@ -1661,6 +1982,26 @@ where
                 agent_response::Payload::Capabilities(self.capabilities.clone())
             }
             agent_request::Payload::GetState(_) => {
+                if self.coordinator.policy_unconfirmed() {
+                    // A prior read failure or external administrative repair
+                    // must be recoverable without an unguarded cleanup RPC.
+                    // Only recheck absence. Never delete based on a state read.
+                    let _gate = self.mutation_gate.lock().await;
+                    if self.coordinator.policy_unconfirmed() {
+                        self.coordinator
+                            .confirm_idle_policy()
+                            .await
+                            .map_err(|error| {
+                                (
+                                    request_id.clone(),
+                                    ServiceError::Lifecycle(AgentLifecycleError::Coordinator(
+                                        error,
+                                    )),
+                                )
+                            })?;
+                        self.activity.changed();
+                    }
+                }
                 // A durable device-only retirement may need the current
                 // process to exit before startup can retry native removal.
                 // Report that precise transition rather than making a new
@@ -1696,11 +2037,33 @@ where
             agent_request::Payload::GetPhysicalNetworkInfo(request) => {
                 let operation_id = parse_operation_id(&request.operation_id)
                     .map_err(|error| (request_id.clone(), error))?;
+                // Publish the observation under the same operation barrier as
+                // lease acquisition and replacement, including read-only RPCs.
+                let _gate = self.mutation_gate.lock().await;
                 agent_response::Payload::PhysicalNetworkInfo(
                     self.physical_network_info(operation_id, caller)
                         .await
                         .map_err(|error| (request_id.clone(), error))?,
                 )
+            }
+            agent_request::Payload::SetWindowsLanBlocks(request) => {
+                let operation = parse_operation_id(&request.operation_id)
+                    .map_err(|error| (request_id.clone(), error))?;
+                let caller = caller.clone();
+                self.mutate(MutationPolicy::Forward, move |coordinator| async move {
+                    coordinator
+                        .set_lan_blocks(
+                            operation,
+                            request.expected_journal_generation,
+                            request.revision,
+                            request.networks,
+                            &caller,
+                        )
+                        .await
+                })
+                .await
+                .map_err(|error| (request_id.clone(), ServiceError::Lifecycle(error)))?;
+                agent_response::Payload::Empty(agent_v1::Empty {})
             }
             agent_request::Payload::SetPresetEndpointCandidates(request) => {
                 self.set_preset_endpoint_candidates(request, caller)
@@ -1728,10 +2091,17 @@ where
                 agent_response::Payload::Empty(agent_v1::Empty {})
             }
             agent_request::Payload::ReleaseLinuxDirectEgress(_)
+            | agent_request::Payload::ApplicationIngress(_)
             | agent_request::Payload::Macos(_) => {
                 return Err((request_id, ServiceError::DirectEgressTarget));
             }
-            agent_request::Payload::AcquireDirectEgress(request) => {
+            request @ (agent_request::Payload::AcquireDirectEgress(_)
+            | agent_request::Payload::ApplicationEgress(_)) => {
+                if egress.is_some() {
+                    return Err((request_id, ServiceError::DirectEgressLeaseAlreadyAcquired));
+                }
+                let (request, purpose) = application::egress_request(request)
+                    .map_err(|error| (request_id.clone(), error))?;
                 let operation_id = parse_operation_id(&request.operation_id)
                     .map_err(|error| (request_id.clone(), error))?;
                 let remote = request
@@ -1741,18 +2111,18 @@ where
                     .map_err(|_| (request_id.clone(), ServiceError::DirectEgressTarget))?;
                 let protocol = u8::try_from(request.protocol)
                     .map_err(|_| (request_id.clone(), ServiceError::DirectEgressTarget))?;
-                let (lease, _) = self
+                let (lease, receipt) = self
                     .acquire_direct_egress(
                         operation_id,
                         remote,
                         protocol,
                         request.expected_generation,
-                        EgressPurpose::from_proto(request.purpose)
-                            .map_err(|error| (request_id.clone(), error))?,
+                        purpose,
                         caller,
                     )
                     .await
                     .map_err(|error| (request_id.clone(), error))?;
+                *egress = Some(receipt);
                 agent_response::Payload::DirectEgressLease(lease)
             }
             agent_request::Payload::ReplaceTunnel(request) => {
@@ -1830,7 +2200,7 @@ where
                 let caller = caller.clone();
                 let state = self
                     .mutate(MutationPolicy::Forward, move |coordinator| async move {
-                        coordinator
+                        let state = coordinator
                             .prepare_managed(
                                 operation_id,
                                 plan,
@@ -1838,11 +2208,12 @@ where
                                 key,
                                 request.expected_journal_generation,
                             )
-                            .await
+                            .await?;
+                        self.clear_direct_egress().await;
+                        Ok(state)
                     })
                     .await
                     .map_err(|error| (request_id.clone(), ServiceError::Lifecycle(error)))?;
-                self.clear_direct_egress().await;
                 agent_response::Payload::State(self.proto_state(&state).await)
             }
             agent_request::Payload::AcquireDeviceLease(_) => {
@@ -1891,12 +2262,14 @@ where
                 let operation_id = parse_operation_id(&request.operation_id)
                     .map_err(|error| (request_id.clone(), error))?;
                 let caller = caller.clone();
-                // Probes belong to the network configuration being replaced.
-                self.clear_probe_leases().await;
                 let state = self
                     .mutate(MutationPolicy::Forward, move |coordinator| async move {
                         coordinator
-                            .begin_chain_transition(operation_id, &caller)
+                            .begin_chain_transition_with_probes(
+                                operation_id,
+                                &caller,
+                                self.clear_probe_leases(),
+                            )
                             .await
                     })
                     .await
@@ -1942,7 +2315,6 @@ where
                 self.recover_stale()
                     .await
                     .map_err(|error| (request_id.clone(), ServiceError::Lifecycle(error)))?;
-                self.clear_direct_egress().await;
                 agent_response::Payload::State(self.proto_state(&self.state().await).await)
             }
             agent_request::Payload::RecoverOrphaned(request) => {
@@ -2150,51 +2522,76 @@ where
         lease_epoch: u64,
     ) -> Result<bool, AgentLifecycleError> {
         let _activity = self.activity.begin(ActivityKind::Background);
-        let recovered = self
-            .mutate(MutationPolicy::Cleanup, move |coordinator| async move {
-                coordinator
-                    .recover_orphaned_startup_tunnel(operation_id, lease_epoch)
-                    .await
-            })
-            .await?;
-        // An orphaned session leaves no Engine to release its probe leases.
-        if recovered {
-            self.clear_probe_leases().await;
+        self.mutate(MutationPolicy::Cleanup, |coordinator| async move {
+            coordinator
+                .recover_orphaned_startup_tunnel_with_egress(
+                    operation_id,
+                    lease_epoch,
+                    self.clear_direct_egress(),
+                )
+                .await
+        })
+        .await
+    }
+
+    // The tunnel pipe can close before an explicit disconnect finishes.
+    // Once network cleanup and device retirement (including a durable
+    // deferral) allow idle exit, there is no longer a tunnel to reattach.
+    async fn wait_for_device_retirement(&self) {
+        loop {
+            // Subscribe before sampling so the last pipe closing cannot be missed.
+            let changed = self.activity.notify.notified();
+            tokio::pin!(changed);
+            let _ = changed.as_mut().enable();
+            if self.coordinator.device_retirement_allows_immediate_exit()
+                && self.coordinator.may_exit_idle().await
+            {
+                return;
+            }
+            changed.await;
         }
-        Ok(recovered)
     }
 
     async fn release_tunnel_lease(&self, operation_id: Uuid, caller: &AuthenticatedCaller) {
         let caller = caller.clone();
-        let lease_epoch = match self
-            .mutate(MutationPolicy::Cleanup, move |coordinator| async move {
-                coordinator
-                    .release_tunnel_lease(operation_id, &caller)
-                    .await
+        let loss = match self
+            .mutate(MutationPolicy::Cleanup, |coordinator| async move {
+                let loss = coordinator
+                    .detach_tunnel_lease(operation_id, &caller)
+                    .await?;
+                if loss.as_ref().is_some_and(|event| event.failure.is_some()) {
+                    // An unverified detach is still a loss of ownership. Revoke
+                    // egress under the same gate but preserve the Kill Switch.
+                    self.clear_direct_egress().await;
+                    warn!("tunnel detach incomplete, retaining protection during reattachment");
+                }
+                Ok(loss)
             })
             .await
         {
-            Ok(Some(lease_epoch)) => lease_epoch,
+            Ok(Some(loss)) => loss,
             Ok(None) => return,
             Err(error) => {
-                warn!(
-                    %operation_id,
-                    %error,
-                    "failed to detach packet session after Engine tunnel lease disconnected"
-                );
-                if let Err(recovery_error) = self.recover_stale().await {
-                    warn!(
-                        %operation_id,
-                        %recovery_error,
-                        "emergency recovery after tunnel lease detach failure also failed"
-                    );
-                }
+                warn!(%operation_id, %error, "failed to record tunnel lease loss");
                 return;
             }
         };
-        tokio::time::sleep(ORPHANED_TUNNEL_RECOVERY_GRACE).await;
+        if tokio::time::timeout(
+            ORPHANED_TUNNEL_RECOVERY_GRACE,
+            self.wait_for_device_retirement(),
+        )
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        let _activity = self.activity.begin(ActivityKind::Background);
         match self
-            .recover_orphaned_tunnel(operation_id, lease_epoch)
+            .mutate(MutationPolicy::Cleanup, |coordinator| async move {
+                coordinator
+                    .recover_lost_tunnel(operation_id, loss, self.clear_direct_egress())
+                    .await
+            })
             .await
         {
             Ok(true) => warn!(
@@ -2380,7 +2777,14 @@ async fn wait_for_idle_exit_after<Backend>(
                     && service.activity.is_empty()
                     && service.coordinator.may_exit_idle().await
                 {
-                    return;
+                    let _gate = service.mutation_gate.lock().await;
+                    if service.coordinator.confirm_idle_policy().await.is_ok()
+                        && service.activity.generation.load(Ordering::Acquire) == generation
+                        && service.activity.is_empty()
+                        && service.coordinator.may_exit_idle().await
+                    {
+                        return;
+                    }
                 }
             }
             () = &mut notified => {}
@@ -2427,14 +2831,19 @@ where
     let mut system_proxy_lease = None;
     let mut tunnel_lease = None;
     let mut direct_egress_lease = None;
-    let mut direct_egress_acquired = false;
     // A probe lease is owned by the pipe that acquired it and ends with it.
     let mut probe_lease: Option<(Uuid, u64)> = None;
     let mut device_lease = None;
+    let mut first = true;
+    let mut application_request = None;
 
     let result = async {
         loop {
-            let read = pipe.read(&mut chunk).await?;
+            let Some(read) =
+                while_egress_live(&mut direct_egress_lease, pipe.read(&mut chunk)).await?
+            else {
+                break Ok(());
+            };
             if read == 0 {
                 break if buffer.is_empty() {
                     Ok(())
@@ -2454,6 +2863,19 @@ where
                     return Err(ServerError::FrameTooLarge(frame.len() - 4));
                 }
                 let request: AgentRequest = decode_frame(frame)?;
+                if first
+                    && matches!(
+                        &request.payload,
+                        Some(agent_request::Payload::ApplicationIngress(_))
+                    )
+                {
+                    if !buffer.is_empty() {
+                        return Err(ServerError::TruncatedFrame);
+                    }
+                    application_request = Some(request);
+                    return Ok(());
+                }
+                first = false;
                 let acquiring_device = matches!(
                     request.payload.as_ref(),
                     Some(agent_request::Payload::AcquireDeviceLease(_))
@@ -2466,18 +2888,6 @@ where
                                 generation: request.lease_generation,
                             }
                         })
-                    }
-                    _ => None,
-                };
-                let direct_operation_id = match request.payload.as_ref() {
-                    Some(agent_request::Payload::AcquireDirectEgress(request)) => {
-                        Uuid::parse_str(request.operation_id.trim()).ok()
-                    }
-                    _ => None,
-                };
-                let direct_purpose = match request.payload.as_ref() {
-                    Some(agent_request::Payload::AcquireDirectEgress(request)) => {
-                        EgressPurpose::from_proto(request.purpose).ok()
                     }
                     _ => None,
                 };
@@ -2538,13 +2948,10 @@ where
                             CoordinatorError::DeviceLeaseRequired,
                         )),
                     )
-                } else if direct_egress_acquired && direct_operation_id.is_some() {
-                    error_response(
-                        request.request_id,
-                        ServiceError::DirectEgressLeaseAlreadyAcquired,
-                    )
                 } else {
-                    service.handle(request, &caller).await
+                    service
+                        .handle_on_pipe(request, &caller, &mut direct_egress_lease)
+                        .await
                 };
                 if response.error.is_none() {
                     if let Some(agent_response::Payload::DeviceLease(lease)) =
@@ -2569,35 +2976,6 @@ where
                     tunnel_lease = Some(next_lease);
                 }
                 if response.error.is_none()
-                    && let (
-                        Some(operation_id),
-                        Some(agent_response::Payload::DirectEgressLease(lease)),
-                    ) = (direct_operation_id, response.payload.as_ref())
-                    && let (Ok(remote), Ok(protocol)) = (
-                        lease.remote_endpoint.parse::<SocketAddr>(),
-                        u8::try_from(lease.protocol),
-                    )
-                {
-                    direct_egress_acquired = true;
-                    let purpose =
-                        direct_purpose.expect("successful direct request has a validated purpose");
-                    // Probe permits are released once, by their lease (release,
-                    // TTL expiry or session cleanup). Releasing them on this
-                    // pipe's end as well would drop a reference that lease owns.
-                    if purpose != EgressPurpose::EndpointProbe {
-                        direct_egress_lease = Some(DirectEgressKey {
-                            operation_id,
-                            remote,
-                            protocol,
-                            interface_luid: lease.interface_luid,
-                            network_generation: lease.network_generation,
-                            purpose,
-                            probe_lease_id: 0,
-                        });
-                    }
-                }
-
-                if response.error.is_none()
                     && let Some((operation_id, acquiring)) = probe_lease_action
                 {
                     if acquiring {
@@ -2614,11 +2992,37 @@ where
                 if encoded.len() > MAX_AGENT_FRAME_BYTES + 4 {
                     return Err(ServerError::FrameTooLarge(encoded.len() - 4));
                 }
-                pipe.write_all(&encoded).await?;
+                if !write_lease_response(
+                    &service.direct_egress,
+                    &mut pipe,
+                    &mut direct_egress_lease,
+                    &encoded,
+                )
+                .await?
+                {
+                    return Ok(());
+                }
             }
         }
     }
     .await;
+    if let Some(request) = application_request {
+        // The owner retains the pipe, activity and process until cleanup.
+        // Cancellation of this connection handler cannot interrupt a native
+        // mutation or drop the only in-process retirement task.
+        return tokio::spawn(application::serve(
+            pipe,
+            service,
+            Arc::new(authenticated),
+            request,
+            _activity,
+        ))
+        .await
+        .map_err(|_| ServerError::ApplicationWorker)?;
+    }
+    // A retired direct permit must signal EOF before any unrelated cleanup
+    // waits on the service mutation barrier or the egress registry.
+    drop(pipe);
     if let Some(operation_id) = system_proxy_lease {
         service
             .release_system_proxy_lease(operation_id, &caller)
@@ -2639,8 +3043,8 @@ where
         }
         None => {}
     }
-    if let Some(key) = direct_egress_lease {
-        service.release_direct_egress(key).await;
+    if let Some(receipt) = direct_egress_lease {
+        service.release_direct_egress(receipt).await;
     }
     if let Some((operation_id, lease_id)) = probe_lease {
         service.retire_probe_lease(operation_id, lease_id).await;
@@ -2730,6 +3134,32 @@ fn acquire_egress_permit_for_purpose<Permit>(
     }
     if matches!(
         purpose,
+        EgressPurpose::RegionHelper | EgressPurpose::RegionDns
+    ) {
+        // DNS interface membership and LAN reachability are checked against
+        // the current physical snapshot before this exact WFP grant.
+        let allowed = if purpose == EgressPurpose::RegionDns {
+            plan.permits_region_dns(remote, protocol.into(), true)
+        } else {
+            plan.permits_region_helper(remote, protocol.into())
+        };
+        return if allowed {
+            install().map(Some)
+        } else {
+            Err(ServiceError::DirectEgressTarget)
+        };
+    }
+    if matches!(purpose, EgressPurpose::Application(_)) {
+        if phase != RecoveryPhase::Active
+            || !plan.kill_switch
+            || !usque_platform::app_ingress::eligible_target(remote)
+        {
+            return Err(ServiceError::DirectEgressNotReady);
+        }
+        return install().map(Some);
+    }
+    if matches!(
+        purpose,
         EgressPurpose::PresetDns | EgressPurpose::PresetMasque
     ) {
         let policy = plan
@@ -2760,13 +3190,18 @@ fn acquire_egress_permit_for_purpose<Permit>(
         }
         return install().map(Some);
     }
-    if purpose == EgressPurpose::EndpointProbe {
+    if matches!(
+        purpose,
+        EgressPurpose::EndpointProbe
+            | EgressPurpose::TunnelEdge(_)
+            | EgressPurpose::TunnelOrigin(_)
+    ) {
         if phase != RecoveryPhase::Active {
             return Err(ServiceError::DirectEgressNotReady);
         }
         // A chain session guard blocks unpermitted physical traffic even
         // without the persistent Kill Switch.
-        return if plan.kill_switch || plan.vpn_chain {
+        return if plan.kill_switch || plan.vpn_chain || remote.port() == 53 {
             install().map(Some)
         } else {
             Ok(None)
@@ -2796,7 +3231,9 @@ fn acquire_egress_permit_for_purpose<Permit>(
     if phase == RecoveryPhase::Prepared {
         return Err(ServiceError::DirectEgressNotReady);
     }
-    if plan.kill_switch {
+    // An explicit, validated DIRECT DNS request needs its exact Engine and
+    // interface grant even when other physical traffic is unrestricted.
+    if plan.kill_switch || remote.port() == 53 {
         install().map(Some)
     } else {
         Ok(None)
@@ -2807,19 +3244,26 @@ fn parse_preset_candidates(
     plan: &ValidatedTunnelPlan,
     request: &agent_v1::SetPresetEndpointCandidatesRequest,
 ) -> Result<Vec<SocketAddr>, ServiceError> {
-    let policy = plan
-        .preset_endpoint_policy
-        .as_ref()
-        .filter(|policy| request.hostname == policy.hostname)
-        .ok_or(ServiceError::DirectEgressTarget)?;
+    if request.ipv6_candidates.len() > crate::plan::MAX_PRESET_IPV6_CANDIDATES {
+        return Err(ServiceError::DirectEgressTarget);
+    }
     let endpoints = request
         .ipv6_candidates
         .iter()
         .map(|value| value.parse().map_err(|_| ServiceError::DirectEgressTarget))
         .collect::<Result<Vec<_>, _>>()?;
-    policy
-        .validate_candidates(&endpoints)
-        .map_err(|_| ServiceError::DirectEgressTarget)?;
+    if request.region_helper {
+        if !plan.valid_region_candidates(&request.hostname, &endpoints) {
+            return Err(ServiceError::DirectEgressTarget);
+        }
+    } else {
+        plan.preset_endpoint_policy
+            .as_ref()
+            .filter(|policy| request.hostname == policy.hostname)
+            .ok_or(ServiceError::DirectEgressTarget)?
+            .validate_candidates(&endpoints)
+            .map_err(|_| ServiceError::DirectEgressTarget)?;
+    }
     Ok(endpoints)
 }
 
@@ -2828,10 +3272,9 @@ fn validate_preset_endpoint_ready(
     generation: u64,
 ) -> Result<(), ServiceError> {
     if generation == 0
-        || journal
-            .plan
-            .as_ref()
-            .is_none_or(|plan| plan.preset_endpoint_policy.is_none())
+        || journal.plan.as_ref().is_none_or(|plan| {
+            plan.preset_endpoint_policy.is_none() && plan.region_preset().is_none()
+        })
     {
         return Err(ServiceError::DirectEgressTarget);
     }
@@ -2876,20 +3319,32 @@ fn select_direct_egress_interface(
 ) -> Result<&agent_v1::PhysicalInterface, ServiceError> {
     let is_dns_lookup =
         purpose.is_dns() || (purpose == EgressPurpose::EndpointProbe && remote.port() == 53);
-    select_direct_egress_interface_for(physical, remote, is_dns_lookup, dns_route_available)
+    select_direct_egress_interface_for(
+        physical,
+        network::ManagedInterfaces::primary(1).unwrap(),
+        remote,
+        is_dns_lookup,
+        dns_route_available,
+    )
 }
 
 /// `is_dns_lookup` selects the NIC that owns the DNS server instead of the
 /// first NIC with an Internet route for the address family.
 fn select_direct_egress_interface_for(
     physical: &agent_v1::PhysicalNetworkInfo,
+    managed: network::ManagedInterfaces,
     remote: SocketAddr,
     is_dns_lookup: bool,
     mut dns_route_available: impl FnMut(&agent_v1::PhysicalInterface) -> Result<bool, ServiceError>,
 ) -> Result<&agent_v1::PhysicalInterface, ServiceError> {
     let family_mask = if remote.is_ipv4() { 1 } else { 2 };
+    let mut available_families = 0;
     for interface in &physical.interfaces {
+        if !managed.physical(interface.interface_luid) || interface.interface_index == 0 {
+            continue;
+        }
         if !is_dns_lookup {
+            available_families |= interface.address_family_mask & 3;
             if interface.address_family_mask & family_mask != 0 {
                 return Ok(interface);
             }
@@ -2914,11 +3369,12 @@ fn select_direct_egress_interface_for(
     }
     Err(if is_dns_lookup {
         ServiceError::DirectEgressTarget
+    } else if available_families != 0 {
+        // The snapshot is usable for other destinations. Only this target
+        // lacks a route family, so existing leases must keep their generation.
+        ServiceError::DirectEgressFamilyUnavailable
     } else {
-        ServiceError::PhysicalNetwork(format!(
-            "no verified physical interface supports {}",
-            if remote.is_ipv6() { "IPv6" } else { "IPv4" }
-        ))
+        ServiceError::PhysicalNetwork("no verified physical address family".to_owned())
     })
 }
 
@@ -2945,19 +3401,13 @@ fn validate_direct_context<'a>(
 
 fn physical_route_context(
     journal: &RecoveryJournal,
-) -> Result<(u64, Vec<RouteReceipt>), ServiceError> {
-    let tunnel_luid = journal
-        .adapter_receipt()
-        .and_then(|receipt| match receipt {
-            MutationReceipt::WintunAdapter { interface_luid, .. } if *interface_luid != 0 => {
-                Some(*interface_luid)
-            }
-            _ => None,
-        })
-        .ok_or(ServiceError::DirectEgressState)?;
+) -> Result<(network::ManagedInterfaces, Vec<RouteReceipt>), ServiceError> {
+    let managed = network::ManagedInterfaces::from_journal(journal)
+        .map_err(|_| ServiceError::DirectEgressState)?;
     let bypasses = journal
         .steps
         .iter()
+        .filter(|step| step.state == MutationState::Applied)
         .filter_map(|step| match &step.receipt {
             MutationReceipt::EndpointBypass { created } => Some(created),
             _ => None,
@@ -2966,7 +3416,7 @@ fn physical_route_context(
         .filter(|route| route.owned)
         .cloned()
         .collect();
-    Ok((tunnel_luid, bypasses))
+    Ok((managed, bypasses))
 }
 
 fn validate_expected_generation(expected: u64, actual: u64) -> Result<(), ServiceError> {
@@ -2977,8 +3427,14 @@ fn validate_expected_generation(expected: u64, actual: u64) -> Result<(), Servic
     }
 }
 
-fn physical_network_fingerprint(interfaces: &[network::PhysicalInterfaceInfo]) -> u64 {
+fn physical_network_fingerprint(
+    operation_id: Uuid,
+    managed: network::ManagedInterfaces,
+    interfaces: &[network::PhysicalInterfaceInfo],
+) -> u64 {
     let mut hasher = DefaultHasher::new();
+    operation_id.hash(&mut hasher);
+    managed.hash(&mut hasher);
     for interface in interfaces {
         interface.interface_luid.hash(&mut hasher);
         interface.interface_index.hash(&mut hasher);
@@ -3313,6 +3769,12 @@ impl Drop for SecurityDescriptor {
 
 #[derive(Debug, thiserror::Error)]
 enum ServiceError {
+    #[error("Windows application ingress is unavailable")]
+    ApplicationUnavailable,
+    #[error("Windows route policies must be enabled for IPv4 and IPv6")]
+    ApplicationRoutePolicies,
+    #[error("application image identity could not be verified")]
+    ApplicationImage,
     #[error("the Agent is finishing durable device-only retirement; retry startup after it exits")]
     DeviceRetiring,
     #[error("the physical network generation changed during socket preparation")]
@@ -3341,6 +3803,8 @@ enum ServiceError {
     PhysicalNetworkOffline,
     #[error("direct egress is available only for the prepared or active tunnel")]
     DirectEgressState,
+    #[error("no verified physical interface supports the target address family")]
+    DirectEgressFamilyUnavailable,
     #[error("direct egress operation owner does not match the authenticated Engine")]
     DirectEgressOwner,
     #[error("direct egress target must be a numeric unicast TCP/UDP endpoint")]
@@ -3364,6 +3828,9 @@ enum ServiceError {
 impl ServiceError {
     fn code(&self) -> (&'static str, bool) {
         match self {
+            Self::ApplicationUnavailable => ("AGENT_APPLICATION_UNAVAILABLE", true),
+            Self::ApplicationRoutePolicies => ("AGENT_APPLICATION_ROUTE_POLICIES", false),
+            Self::ApplicationImage => ("AGENT_APPLICATION_IMAGE", false),
             Self::DeviceRetiring => ("AGENT_DEVICE_RETIRING", true),
             Self::StaleGeneration => ("AGENT_STALE_GENERATION", true),
             Self::ProtocolVersion(_) => ("AGENT_PROTOCOL_MISMATCH", false),
@@ -3379,6 +3846,7 @@ impl ServiceError {
                 ("AGENT_INVALID_DIRECT_EGRESS", false)
             }
             Self::DirectEgressState => ("AGENT_DIRECT_EGRESS_UNAVAILABLE", true),
+            Self::DirectEgressFamilyUnavailable => ("AGENT_DIRECT_FAMILY_UNAVAILABLE", true),
             Self::DirectEgressNotReady => ("AGENT_DIRECT_EGRESS_NOT_READY", true),
             Self::DirectEgressLimit => ("AGENT_DIRECT_EGRESS_LIMIT", true),
             Self::PhysicalNetwork(_) => ("AGENT_PHYSICAL_NETWORK_UNAVAILABLE", true),
@@ -3400,6 +3868,9 @@ impl ServiceError {
                 ("SERVICE_START_MODE_UNAVAILABLE", false)
             }
             Self::Lifecycle(AgentLifecycleError::ShuttingDown) => ("AGENT_SHUTTING_DOWN", false),
+            Self::Lifecycle(AgentLifecycleError::Coordinator(
+                CoordinatorError::UnconfirmedPolicy,
+            )) => ("AGENT_WFP_RECOVERY_BLOCKED", false),
             Self::Lifecycle(AgentLifecycleError::Coordinator(
                 CoordinatorError::RecoveryConflict,
             )) => ("AGENT_RECOVERY_CONFLICT", false),
@@ -3442,6 +3913,8 @@ impl ServiceError {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
+    #[error("application ingress worker stopped unexpectedly")]
+    ApplicationWorker,
     #[error("Agent pipe name is invalid")]
     InvalidPipeName,
     #[error("Agent pipe I/O failed: {0}")]
@@ -3589,6 +4062,99 @@ mod tests {
     }
 
     #[test]
+    fn physical_context_rejects_a_stale_or_foreign_device_binding() {
+        use crate::journal::{DeviceState, ManagedDevice, OperationKind};
+
+        let id = Uuid::new_v4();
+        let device = ManagedDevice {
+            device_id: id,
+            generation: 3,
+            agent_instance: Uuid::new_v4(),
+            owner_sid: "S-1-5-21-10".into(),
+            owner_process_id: 42,
+            state: DeviceState::InUse,
+            receipt: MutationReceipt::WintunAdapter {
+                adapter_name: ManagedDevice::name(id),
+                adapter_guid: id,
+                interface_luid: 7,
+            },
+        };
+        let mut journal = RecoveryJournal {
+            operation_kind: Some(OperationKind::Tunnel),
+            operation_id: Some(Uuid::new_v4()),
+            phase: RecoveryPhase::Prepared,
+            owner_sid: Some(device.owner_sid.clone()),
+            owner_process_id: Some(device.owner_process_id),
+            device_binding: Some(device.binding()),
+            device: Some(device),
+            plan: Some(egress_plan()),
+            ..Default::default()
+        };
+        let (managed, _) = physical_route_context(&journal).unwrap();
+        assert!(!managed.physical(7));
+        let mut stale = journal.clone();
+        stale.device_binding.as_mut().unwrap().generation += 1;
+        assert!(physical_route_context(&stale).is_err());
+        journal.owner_sid = Some("S-1-5-21-11".into());
+        assert!(physical_route_context(&journal).is_err());
+    }
+
+    #[test]
+    fn direct_and_dns_selection_ignore_both_managed_interfaces_and_retire_old_observations() {
+        let operation = Uuid::new_v4();
+        let mut managed = network::ManagedInterfaces::primary(111).unwrap();
+        let before = physical_network_fingerprint(operation, managed, &[]);
+        managed.include(222).unwrap();
+        let after = physical_network_fingerprint(operation, managed, &[]);
+        assert_ne!(before, after);
+        assert_ne!(
+            after,
+            physical_network_fingerprint(Uuid::new_v4(), managed, &[])
+        );
+        let mut physical = agent_v1::PhysicalNetworkInfo {
+            generation: 7,
+            interfaces: [111, 222, 333]
+                .into_iter()
+                .map(|luid| agent_v1::PhysicalInterface {
+                    interface_luid: luid,
+                    interface_index: luid as u32,
+                    address_family_mask: 3,
+                    dns_servers: vec!["192.0.2.53".into()],
+                })
+                .collect(),
+        };
+        for dns in [false, true] {
+            let target = if dns {
+                "192.0.2.53:53"
+            } else {
+                "198.51.100.1:443"
+            }
+            .parse()
+            .unwrap();
+            let selected =
+                select_direct_egress_interface_for(&physical, managed, target, dns, |interface| {
+                    assert_eq!(interface.interface_luid, 333);
+                    Ok(true)
+                })
+                .unwrap();
+            assert_eq!(selected.interface_luid, 333);
+        }
+        physical.interfaces.truncate(2);
+        for dns in [false, true] {
+            assert!(
+                select_direct_egress_interface_for(
+                    &physical,
+                    managed,
+                    "192.0.2.53:53".parse().unwrap(),
+                    dns,
+                    |_| panic!("virtual DNS owner reached the route lookup"),
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn preset_dns_selects_its_owning_interface_and_exact_link_local_scope() {
         let physical = agent_v1::PhysicalNetworkInfo {
             generation: 42,
@@ -3728,6 +4294,61 @@ mod tests {
     }
 
     #[test]
+    fn missing_physical_family_is_reported_as_a_target_error() {
+        let physical = agent_v1::PhysicalNetworkInfo {
+            generation: 42,
+            interfaces: vec![agent_v1::PhysicalInterface {
+                interface_luid: 111,
+                interface_index: 11,
+                dns_servers: Vec::new(),
+                address_family_mask: 1,
+            }],
+        };
+        let error = select_direct_egress_interface(
+            &physical,
+            "[2001:db8::7]:443".parse().unwrap(),
+            EgressPurpose::Generic,
+            |_| panic!("generic targets do not inspect DNS routes"),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ServiceError::DirectEgressFamilyUnavailable));
+        assert_eq!(error.code(), ("AGENT_DIRECT_FAMILY_UNAVAILABLE", true));
+        let selected = select_direct_egress_interface(
+            &physical,
+            "192.0.2.7:443".parse().unwrap(),
+            EgressPurpose::Generic,
+            |_| panic!("generic targets do not inspect DNS routes"),
+        )
+        .unwrap();
+        assert_eq!(selected.interface_luid, 111);
+    }
+
+    #[test]
+    fn unusable_physical_snapshot_is_not_a_single_family_miss() {
+        for (interface_luid, interface_index, address_family_mask) in
+            [(1, 11, 1), (111, 0, 1), (111, 11, 0)]
+        {
+            let physical = agent_v1::PhysicalNetworkInfo {
+                generation: 42,
+                interfaces: vec![agent_v1::PhysicalInterface {
+                    interface_luid,
+                    interface_index,
+                    address_family_mask,
+                    ..Default::default()
+                }],
+            };
+            let error = select_direct_egress_interface(
+                &physical,
+                "[2001:db8::7]:443".parse().unwrap(),
+                EgressPurpose::Generic,
+                |_| panic!("generic targets do not inspect DNS routes"),
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), ("AGENT_PHYSICAL_NETWORK_UNAVAILABLE", true));
+        }
+    }
+
+    #[test]
     fn automatic_egress_is_exact_ready_and_distinct_from_generic() {
         let mut plan = egress_plan();
         plan.automatic_endpoint_policy = Some(usque_core::AutomaticEndpointPolicy {
@@ -3790,9 +4411,29 @@ mod tests {
             }
         }
         for code in 4..=6 {
-            assert!(EgressPurpose::from_proto(code).is_ok());
+            assert!(EgressPurpose::from_proto(code, "").is_ok());
+            assert!(EgressPurpose::from_proto(code, "192.168.1.7:45678").is_err());
         }
-        assert!(EgressPurpose::from_proto(7).is_err());
+        for code in [7, 8] {
+            assert!(EgressPurpose::from_proto(code, "192.168.1.7:45678").is_ok());
+            for invalid in [
+                "",
+                "0.0.0.0:45678",
+                "127.0.0.1:45678",
+                "[::1]:45678",
+                "192.168.1.7:0",
+            ] {
+                assert!(EgressPurpose::from_proto(code, invalid).is_err());
+            }
+        }
+        for (value, purpose) in [
+            (9, EgressPurpose::RegionHelper),
+            (10, EgressPurpose::RegionDns),
+        ] {
+            assert_eq!(EgressPurpose::from_proto(value, "").unwrap(), purpose);
+            assert!(EgressPurpose::from_proto(value, "192.168.1.7:45678").is_err());
+        }
+        assert!(EgressPurpose::from_proto(11, "").is_err());
         let mut journal = RecoveryJournal::clean(1);
         journal.phase = RecoveryPhase::Prepared;
         journal.plan = Some(plan);
@@ -3828,13 +4469,9 @@ mod tests {
                 ..base
             };
             assert!(registry.has_capacity(key));
-            registry.entries.insert(
-                key,
-                DirectEgressEntry {
-                    references: 1,
-                    _permit: None,
-                },
-            );
+            registry
+                .entries
+                .insert(key, DirectEgressEntry::new(1, None));
         }
         let extra = DirectEgressKey {
             remote: "162.159.199.99:443".parse().unwrap(),
@@ -3847,13 +4484,9 @@ mod tests {
             ..base
         };
         assert!(registry.has_capacity(generic));
-        registry.entries.insert(
-            generic,
-            DirectEgressEntry {
-                references: 1,
-                _permit: None,
-            },
-        );
+        registry
+            .entries
+            .insert(generic, DirectEgressEntry::new(1, None));
         registry.release(base);
         assert!(registry.entries.contains_key(&generic));
         assert!(registry.has_capacity(extra));
@@ -3910,6 +4543,119 @@ mod tests {
                 .unwrap_err();
                 assert_eq!(error.code(), ("AGENT_DIRECT_EGRESS_NOT_READY", true));
             }
+        }
+    }
+
+    #[test]
+    fn regional_permits_never_authorize_generic_egress_or_outlive_preparation() {
+        let mut plan = egress_plan();
+        let target = "8.8.8.8:1194".parse().unwrap();
+        let issue = |plan: &ValidatedTunnelPlan, phase, purpose, protocol| {
+            acquire_egress_permit_for_purpose(plan, phase, target, protocol, purpose, || Ok(1))
+        };
+        let helper = EgressPurpose::RegionHelper;
+        assert!(issue(&plan, RecoveryPhase::Prepared, helper, 17).is_err());
+        plan.region_helper = Some(agent_v1::RegionHelperPolicy {
+            targets: vec![agent_v1::RegionHelperTarget {
+                address: "8.8.8.8".into(),
+                port: 1194,
+            }],
+            protocol: 17,
+            ..Default::default()
+        });
+        assert_eq!(
+            issue(&plan, RecoveryPhase::Prepared, helper, 17).unwrap(),
+            Some(1)
+        );
+        assert!(issue(&plan, RecoveryPhase::Prepared, helper, 6).is_err());
+        assert!(issue(&plan, RecoveryPhase::Prepared, EgressPurpose::Generic, 17).is_err());
+        assert!(issue(&plan, RecoveryPhase::Active, EgressPurpose::RegionDns, 17).is_err());
+        assert!(issue(&plan, RecoveryPhase::Clean, helper, 17).is_err());
+        assert!(
+            acquire_egress_permit_for_purpose::<()>(
+                &plan,
+                RecoveryPhase::Prepared,
+                target,
+                17,
+                helper,
+                || Err(ServiceError::DirectEgressNotReady)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn tunnel_permits_require_active_protection_and_do_not_fallback_on_failure() {
+        let plan = egress_plan();
+        let edge = usque_platform::tunnel_edges()[0];
+        for (purpose, peer) in [
+            (
+                EgressPurpose::TunnelEdge("192.168.1.7:45678".parse().unwrap()),
+                edge,
+            ),
+            (
+                EgressPurpose::TunnelOrigin("192.168.1.7:45678".parse().unwrap()),
+                "192.168.1.21:443".parse().unwrap(),
+            ),
+        ] {
+            assert!(
+                acquire_egress_permit_for_purpose::<()>(
+                    &plan,
+                    RecoveryPhase::Prepared,
+                    peer,
+                    6,
+                    purpose,
+                    || panic!("no bootstrap grant for Tunnel")
+                )
+                .is_err()
+            );
+            assert!(
+                acquire_egress_permit_for_purpose::<()>(
+                    &plan,
+                    RecoveryPhase::Active,
+                    peer,
+                    17,
+                    purpose,
+                    || Err(ServiceError::DirectEgress(wfp::WfpError::EmptyEngineHandle))
+                )
+                .is_err()
+            );
+            assert_eq!(
+                acquire_egress_permit_for_purpose(
+                    &plan,
+                    RecoveryPhase::Active,
+                    peer,
+                    17,
+                    purpose,
+                    || Ok(3)
+                )
+                .unwrap(),
+                Some(3)
+            );
+        }
+    }
+
+    #[test]
+    fn direct_dns_needs_an_exact_permit_even_when_the_kill_switch_is_off() {
+        let mut plan = egress_plan();
+        plan.kill_switch = false;
+        for protocol in [6, 17] {
+            let remote = "192.0.2.53:53".parse().unwrap();
+            assert_eq!(
+                acquire_egress_permit(&plan, RecoveryPhase::Active, remote, protocol, || Ok(1))
+                    .unwrap(),
+                Some(1)
+            );
+            assert!(
+                acquire_egress_permit::<()>(
+                    &plan,
+                    RecoveryPhase::Prepared,
+                    remote,
+                    protocol,
+                    || panic!("not connected")
+                )
+                .is_err()
+            );
         }
     }
 
@@ -3987,6 +4733,10 @@ mod tests {
         assert_eq!(
             ServiceError::PhysicalNetworkOffline.code(),
             ("AGENT_PHYSICAL_NETWORK_OFFLINE", true)
+        );
+        assert_eq!(
+            ServiceError::DirectEgressFamilyUnavailable.code(),
+            ("AGENT_DIRECT_FAMILY_UNAVAILABLE", true)
         );
     }
 
@@ -4066,13 +4816,9 @@ mod tests {
         };
         let mut registry = DirectEgressRegistry::default();
         for lease_id in [1, 2] {
-            registry.entries.insert(
-                key(lease_id),
-                DirectEgressEntry {
-                    references: 1,
-                    _permit: None,
-                },
-            );
+            registry
+                .entries
+                .insert(key(lease_id), DirectEgressEntry::new(1, None));
         }
         // Lease 1 expired; lease 2 (another operation slot) is current.
         registry
@@ -4086,6 +4832,79 @@ mod tests {
         registry.prune_expired_probe_leases();
         assert!(registry.entries.contains_key(&key(2)));
         registry.clear_probe_leases();
+        assert!(registry.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidation_ends_idle_pipe_and_old_eof_cannot_release_an_identical_successor() {
+        let key = DirectEgressKey {
+            operation_id: Uuid::new_v4(),
+            remote: "203.0.113.9:443".parse().unwrap(),
+            protocol: 17,
+            interface_luid: 9,
+            network_generation: 1,
+            purpose: EgressPurpose::Generic,
+            probe_lease_id: 0,
+        };
+        let mut registry = DirectEgressRegistry::default();
+        registry
+            .entries
+            .insert(key, DirectEgressEntry::new(2, None));
+        let mut idle = Some(registry.entries[&key].observe(key));
+        let mut late = Some(registry.entries[&key].observe(key));
+        {
+            let pending = while_egress_live(&mut idle, std::future::pending::<io::Result<()>>());
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("live permit cannot close"),
+                () = std::future::ready(()) => {}
+            }
+            registry.entries.clear();
+            registry
+                .entries
+                .insert(key, DirectEgressEntry::new(1, None));
+            let result = tokio::time::timeout(Duration::from_secs(2), pending)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.is_none());
+        }
+        // Even an already-ready response on the previous pipe cannot be
+        // delivered after the old authorization was removed.
+        assert!(
+            while_egress_live(&mut late, std::future::ready(Ok(())))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        registry.release_pipe(idle.take().unwrap());
+        registry.release_pipe(late.take().unwrap());
+        assert_eq!(registry.entries[&key].references, 1);
+        let mut current = Some(registry.entries[&key].observe(key));
+        assert_eq!(
+            while_egress_live(&mut current, std::future::ready(Ok(42)))
+                .await
+                .unwrap(),
+            Some(42)
+        );
+        assert!(!registry.can_stage_device());
+        assert!(
+            while_egress_live(&mut current, async {
+                registry.invalidate_before(2);
+                Ok(42)
+            })
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(registry.can_stage_device());
+        assert!(
+            while_egress_live(&mut current, std::future::ready(Ok(())))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(registry.entries.is_empty());
     }
 
@@ -4105,20 +4924,12 @@ mod tests {
             ..old
         };
         let mut registry = DirectEgressRegistry::default();
-        registry.entries.insert(
-            old,
-            DirectEgressEntry {
-                references: 1,
-                _permit: None,
-            },
-        );
-        registry.entries.insert(
-            new,
-            DirectEgressEntry {
-                references: 2,
-                _permit: None,
-            },
-        );
+        registry
+            .entries
+            .insert(old, DirectEgressEntry::new(1, None));
+        registry
+            .entries
+            .insert(new, DirectEgressEntry::new(2, None));
         registry.invalidate_before(2);
         // A delayed generation-one snapshot cleanup cannot remove generation
         // two, including a permit inserted before cleanup obtained its lock.
@@ -4155,6 +4966,7 @@ mod tests {
     struct ProxyBackend;
 
     struct ScriptedRecoveryBackend {
+        orphan: AtomicBool,
         transient_failures_remaining: AtomicUsize,
         blocked: AtomicBool,
         restore_calls: AtomicUsize,
@@ -4163,6 +4975,7 @@ mod tests {
     impl ScriptedRecoveryBackend {
         fn transient(failures: usize) -> Self {
             Self {
+                orphan: AtomicBool::new(false),
                 transient_failures_remaining: AtomicUsize::new(failures),
                 blocked: AtomicBool::new(false),
                 restore_calls: AtomicUsize::new(0),
@@ -4171,6 +4984,7 @@ mod tests {
 
         fn blocked() -> Self {
             Self {
+                orphan: AtomicBool::new(false),
                 transient_failures_remaining: AtomicUsize::new(0),
                 blocked: AtomicBool::new(true),
                 restore_calls: AtomicUsize::new(0),
@@ -4193,6 +5007,10 @@ mod tests {
 
     #[async_trait]
     impl PrivilegedBackend for BlockingProxyBackend {
+        async fn persistent_policy(&self) -> Result<PersistentPolicy, BackendError> {
+            Ok(PersistentPolicy::default())
+        }
+
         async fn plan_step(
             &self,
             kind: MutationKind,
@@ -4239,6 +5057,10 @@ mod tests {
 
     #[async_trait]
     impl PrivilegedBackend for BlockingAutomaticBackend {
+        async fn persistent_policy(&self) -> Result<PersistentPolicy, BackendError> {
+            Ok(PersistentPolicy::default())
+        }
+
         async fn plan_step(
             &self,
             kind: MutationKind,
@@ -4288,6 +5110,14 @@ mod tests {
 
     #[async_trait]
     impl PrivilegedBackend for ScriptedRecoveryBackend {
+        async fn persistent_policy(&self) -> Result<PersistentPolicy, BackendError> {
+            let mut policy = PersistentPolicy::default();
+            if self.orphan.load(Ordering::Acquire) {
+                policy.primary = crate::coordinator::FilterPresence::Present;
+            }
+            Ok(policy)
+        }
+
         async fn create_device(
             &self,
             mut receipt: MutationReceipt,
@@ -4741,6 +5571,10 @@ mod tests {
 
     #[async_trait]
     impl PrivilegedBackend for RejectingBackend {
+        async fn persistent_policy(&self) -> Result<PersistentPolicy, BackendError> {
+            Ok(PersistentPolicy::default())
+        }
+
         async fn plan_step(
             &self,
             _kind: MutationKind,
@@ -4767,6 +5601,10 @@ mod tests {
 
     #[async_trait]
     impl PrivilegedBackend for ProxyBackend {
+        async fn persistent_policy(&self) -> Result<PersistentPolicy, BackendError> {
+            Ok(PersistentPolicy::default())
+        }
+
         async fn plan_step(
             &self,
             _kind: MutationKind,
@@ -4854,6 +5692,8 @@ mod tests {
                 automatic_recovery: false,
                 dynamic_hostname_endpoint_leases: false,
                 connected_endpoint_probe_leases: false,
+                windows_application_ingress: false,
+                windows_lan_blocks: false,
             },
         ));
         let pipe_name = format!("{AGENT_PIPE_NAME}.test-{}", Uuid::new_v4());
@@ -4981,6 +5821,85 @@ mod tests {
             .await
             .expect("cleanup result");
         assert!(reached.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn untracked_guard_has_a_blocked_reply_and_read_only_diagnostics_without_a_fake_operation()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let backend = Arc::new(ScriptedRecoveryBackend::transient(0));
+        backend.orphan.store(true, Ordering::Release);
+        let coordinator = Arc::new(
+            AgentCoordinator::open(
+                JournalStore::new(directory.path().join("missing.json")),
+                Arc::clone(&backend),
+            )
+            .unwrap(),
+        );
+        let service = Arc::new(AgentService::new(
+            coordinator.clone(),
+            automatic_recovery_capabilities(),
+        ));
+        assert!(
+            service
+                .reconcile_removed_adapter_dependencies()
+                .await
+                .is_err()
+        );
+        assert!(!coordinator.may_exit_idle().await);
+        // The same preflight must run before touching SCM. A controller
+        // error here would mean we attempted to re-arm an unowned policy.
+        let forward = AgentService::with_start_mode_controller(
+            Arc::clone(&coordinator),
+            automatic_recovery_capabilities(),
+            Arc::new(FailingStartModeController),
+        );
+        assert!(matches!(
+            forward
+                .mutate(MutationPolicy::Forward, |_| async {
+                    panic!("unowned policy admitted a new mutation")
+                })
+                .await,
+            Err::<(), _>(AgentLifecycleError::Coordinator(
+                CoordinatorError::UnconfirmedPolicy
+            ))
+        ));
+        let state = service.current_proto_platform_state().await;
+        assert_eq!(state.actual_wfp_state, "residual");
+        assert!(state.pending_cleanup);
+        let response = service
+            .handle(
+                AgentRequest {
+                    protocol_version: AGENT_PROTOCOL_VERSION,
+                    request_id: "orphan-state".into(),
+                    payload: Some(agent_request::Payload::GetState(
+                        agent_v1::GetStateRequest {},
+                    )),
+                },
+                &test_caller(),
+            )
+            .await;
+        let error = response.error.unwrap();
+        assert_eq!(error.code, "AGENT_WFP_RECOVERY_BLOCKED");
+        assert!(!error.retryable);
+        assert!(service.state().await.operation_id.is_none());
+        assert_eq!(backend.restore_calls.load(Ordering::Acquire), 0);
+        backend.orphan.store(false, Ordering::Release);
+        let checked = service
+            .handle(
+                AgentRequest {
+                    protocol_version: AGENT_PROTOCOL_VERSION,
+                    request_id: "after-repair".into(),
+                    payload: Some(agent_request::Payload::GetState(
+                        agent_v1::GetStateRequest {},
+                    )),
+                },
+                &test_caller(),
+            )
+            .await;
+        assert!(checked.error.is_none());
+        assert_eq!(backend.restore_calls.load(Ordering::Acquire), 0);
+        assert!(coordinator.may_exit_idle().await);
     }
 
     #[tokio::test]

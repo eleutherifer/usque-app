@@ -85,7 +85,9 @@ impl ControlService {
         {
             revisions.push(sub_rev);
         }
-        if let Some(selection) = profile.custom_chain() {
+        let helper = profile.manual_region_helper();
+        let exit = helper.as_ref().unwrap_or(profile);
+        if let Some(selection) = exit.custom_chain() {
             if selection.profile_id.is_some() {
                 let (summary, _, _) = usque_core::chain_exit::store::ChainProfileStore::new(
                     parent,
@@ -99,8 +101,13 @@ impl ControlService {
                 })?;
                 revisions.push(format!("{}:{}", summary.revision, summary.edit_revision));
             }
-        } else if profile.chain_enabled() {
-            let selection = profile.vpn_gate.selection.as_ref().ok_or(
+        } else if exit.chain_enabled()
+            && let Some(country) = &exit.vpn_gate.country
+        {
+            // Nodes are chosen after WARP connects; nothing local is pinned.
+            revisions.push(format!("country:{country}"));
+        } else if exit.chain_enabled() {
+            let selection = exit.vpn_gate.selection.as_ref().ok_or(
                 ControlServiceError::ScenarioUnavailable("SCENARIO_DEPENDENCY_UNAVAILABLE"),
             )?;
             usque_core::vpngate::CatalogueStore::new(cache)
@@ -201,6 +208,7 @@ impl ControlService {
         let pins_gate = matches!(
             &command,
             ScenarioCommand::Save { settings, .. } if settings.vpn_gate.selection.is_some()
+                || settings.exit_region.as_ref().is_some_and(|r| r.enabled && r.node.is_some())
         );
         let lifecycle = if applying || pins_gate {
             Some(
@@ -301,6 +309,21 @@ impl ControlService {
         let commit_context = context.clone();
         let commit = tokio::task::spawn_blocking(move || {
             store.update::<_, ControlServiceError>(|latest| {
+                if let ScenarioCommand::Save { settings, .. } = &command
+                    && let Some(selection) = settings
+                        .exit_region
+                        .as_ref()
+                        .filter(|r| r.enabled)
+                        .and_then(|r| r.node.as_ref())
+                {
+                    usque_core::vpngate::CatalogueStore::new(&cache)
+                        .pin(selection)
+                        .map_err(|_| {
+                            ControlServiceError::ScenarioUnavailable(
+                                "SCENARIO_DEPENDENCY_UNAVAILABLE",
+                            )
+                        })?;
+                }
                 if let ScenarioCommand::Save { settings, .. } = &command
                     && let Some(selection) = &settings.vpn_gate.selection
                 {

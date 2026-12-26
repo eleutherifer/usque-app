@@ -8,7 +8,10 @@ the action for the entry or pasted batch — **Direct** (DIRECT), **Block**
 (REJECT) or **Through Usque** (PROXY) — then **Apply changes**. The list shows
 each target with its action and no numbering, because order does not affect
 matching.
-Settings are shared across accounts. During a stable connection, custom-rule
+These settings are shared across accounts. [Zero Trust private routes and DNS](ZERO_TRUST_EXPERIMENTAL.md#reach-a-private-network)
+are configured separately per account. On the matching account, private
+networks and suffixes use the tunnel even when LAN access or DIRECT rules
+are enabled. Explicit blocks still apply. During a stable connection, custom-rule
 edits apply to new flows without reconnecting. Check the apply result: a saved
 change can remain pending when disconnected, busy or recovering, or when the
 current platform cannot safely prepare DIRECT resources. Country, LAN, DNS and
@@ -53,6 +56,14 @@ Direct failures retain the existing tunnel fallback and socket-protection rules,
 except when the physical network is known to lack the destination address family.
 VPN platform exclusions and Windows' fixed loopback/simple-hostname proxy
 exceptions retain their existing boundaries.
+
+With Windows TUN and automatic LAN bypass active, an explicit REJECT IP
+or CIDR also blocks new connections that would otherwise follow a physical
+on-link route. The Engine sends only the effective private and link-local
+denials to the Agent. More specific DIRECT or PROXY rules carve out exceptions
+without adding OS permits. The dynamic policy follows the packet session and
+requires a matching Agent. A failed update or more than 8192 expanded prefixes
+cannot be reported as applied. Domain rules still require a visible hostname.
 
 | Action | Application traffic |
 | --- | --- |
@@ -120,9 +131,14 @@ and corrupt GeoSite when present, prevent applying or starting the configuration
 CN uses the upstream checksummed `cn.dat`. Other countries are extracted from
 the checksummed `geoip.dat` aggregate, cached once and rechecked against its
 upstream SHA-256 before reuse. Only the requested country is written into its
-country cache. Downloads retain the HTTPS/source allowlist, atomic replacement
-and last-good-cache behavior, with an 8 MiB country limit and a 32 MiB aggregate
-limit. A failed download leaves existing country data intact.
+country cache. Downloads use allowlisted HTTPS sources and replace the cache
+atomically. A failed download leaves existing country data intact.
+
+GeoIP, GeoSite (including Ads) and checksum downloads automatically accept
+Brotli (preferred), gzip or uncompressed responses. Usque verifies SHA-256
+against the decoded rule bytes. Size limits apply separately to the transferred
+and decoded data, with 8 MiB for a single country, 32 MiB for the GeoIP
+aggregate, 16 MiB for GeoSite and 8 KiB for each checksum file.
 
 ## Ads
 
@@ -152,8 +168,10 @@ when available.
 Ads switches and verified catalog replacements apply to new requests in the
 current session without reconnecting. A session-owned shared matcher swaps only
 complete validated categories and retains its previous good revision on failure.
-The native process observes atomic cache replacements once per second, including
-Android downloads made by the UI process. Its watcher expires with the session.
+While Ads is enabled, the native process checks for atomic cache replacements
+once per second, including Android downloads made by the UI process. Disabling
+Ads pauses those checks. Enabling it refreshes the rules immediately. The
+watcher expires with the session.
 The page reports actual runtime activation separately from rule availability.
 Existing established flows and DNS answers already cached by applications are
 not terminated or flushed; this is domain filtering, not retroactive inspection.
@@ -195,6 +213,12 @@ Android apps outside the VPN (apps left unselected by **Proxy only selected
 apps** or selected by **Bypass selected apps**) and tunnel control traffic
 never enter the engine, so these rules, Ads and Usque DNS do not apply to them.
 This is not a system-wide firewall or TLS inspection feature.
+
+[Windows per-app routing](DESKTOP_PER_APP.md) can grant direct access to
+verified executables on one compatible VPN connection. Review the paths
+and confirm the exception explicitly. Saving the list does not activate it.
+Applications outside the approved direct set remain on the protected path.
+Linux and macOS do not apply saved desktop lists.
 
 Configuration schema 24 migrates legacy domain/CIDR bypass targets to DIRECT
 rules and retains countries. Those CIDRs no longer install physical routes or
@@ -245,8 +269,13 @@ DNS 路由提示同时绑定网络代次与规则版本，旧查询在版本切�
 启用需要有效 GeoIP，GeoSite 国家域名分类为可选；没有域名分类时，仍可按 IP 目标
 匹配国家，域名目标及未匹配的地址沿用隧道路由。缺少或损坏的 GeoIP，以及已存在但损坏的 GeoSite
 会阻止应用设置或连接。CN 使用带校验的 `cn.dat`，其他国家从带 SHA-256 校验的 `geoip.dat`
-总库提取；总库共用缓存，每次复用前重新对照上游校验值。单国上限 8 MiB，总库上限 32 MiB，
-保留 HTTPS、来源白名单、原子替换和下载失败保留旧数据的保护。
+总库提取。总库共用缓存，每次复用前重新对照上游校验值。下载仅使用白名单内的 HTTPS 来源，
+验证成功后原子替换缓存，下载失败时保留旧数据。
+
+下载 GeoIP、GeoSite（含广告拦截规则）和校验文件时，应用自动协商压缩格式，优先使用
+Brotli，也支持 gzip 和未压缩响应。应用对解压后的规则数据进行 SHA-256 校验。
+传输和解压后的数据分别受相同的大小限制。单国 GeoIP 上限为 8 MiB，GeoIP 总库为
+32 MiB，GeoSite 为 16 MiB，每个校验文件为 8 KiB。
 
 **高级网络设置 → 路由与保护 → 允许访问局域网** 对所有输出生效：VPN/TUN、HTTP 转发及 CONNECT
 （包括 Windows、Linux 与 macOS 桌面系统代理）、SOCKS5 TCP/UDP；UDP 仍受所选数据平面能力限制。
@@ -258,6 +287,12 @@ ULA/链路本地网段自动走受保护的直连路径；关闭后取消自动�
 解析得到的内网地址可直连，不额外查询物理网络 DNS；旧配置若设为由代理服务器解析，开启此选项时
 改为通过当前出口 DNS 获取并检查 IP。除物理网络已明确不支持目标地址族外，直连失败仍按现有规则回退到隧道。系统 VPN 排除规则和 Windows
 固定的回环地址/简单主机名例外保持原有边界。
+
+Windows 虚拟网卡启用自动局域网绕过时，显式 REJECT 地址或网段规则也会拦截原本会
+沿物理网卡在链路路由发起的新连接。引擎只把实际需要拒绝的私网和链路本地网段交给
+Agent。更具体的 DIRECT 或 PROXY 规则会从拒绝范围中排除，无需增加系统放行规则。
+动态策略随数据包会话清理，需配套版本的 Agent。更新失败或拆分超过 8192 个前缀时，
+设置不会标为已应用。域名规则仍需能识别主机名。
 
 本地物理网络仅支持 IPv4 时，若 DIRECT 域名的 AAAA 回答仅含无法直连的公网 IPv6 地址，
 分流 DNS 返回成功但无地址的响应，使应用使用 IPv4；仅支持 IPv6 时对 A 回答作相同处理。
@@ -293,3 +328,7 @@ Ads 误拦截可通过自定义域名 DIRECT／PROXY 放行。Ads 默认关闭�
 直连支持 TCP/UDP，其他协议沿用隧道能力。应用自行使用加密 DNS、系统局域网绕过仍有上述可见性边界；
 Android 不经过 VPN 的应用（“仅代理选中的应用”中未勾选的应用，或“绕过选中的应用”中勾选的应用）
 不进入引擎，分流规则、Ads 和 Usque DNS 对其不生效。不能将此功能视为全系统防火墙。
+
+[Windows 分应用代理](DESKTOP_PER_APP.md)可在兼容的 VPN 连接中允许已核验的程序直连。
+仅保存名单不会启用分流。每次连接需要核对程序路径并明确确认，其他应用仍受隧道保护。
+Linux 和 macOS 不会应用已保存的桌面名单。

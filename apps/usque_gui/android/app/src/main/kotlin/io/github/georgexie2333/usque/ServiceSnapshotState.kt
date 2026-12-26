@@ -10,6 +10,51 @@ import java.time.Instant
  * standing up the full VPN service.
  */
 internal class ServiceSnapshotState {
+    @Volatile var clearing = false
+        private set
+
+    // After acknowledgement the activity still owns a creating bind until
+    // local deletion finishes. Retire any new started owner in this window.
+    var clearAcknowledged = false
+        private set
+
+    fun beginClear() {
+        clearAcknowledged = false
+        clearing = true
+    }
+
+    fun acknowledgeClear() {
+        reset("disconnected")
+        clearAcknowledged = true
+    }
+
+    fun busyReply(what: Int): Int? {
+        if (!clearing) return null
+        return when (what) {
+            UsqueVpnService.MSG_ENDPOINT_SUBSCRIPTIONS,
+            UsqueVpnService.MSG_DIAGNOSTIC_PROBE,
+            UsqueVpnService.MSG_VPN_GATE,
+            UsqueVpnService.MSG_PROTON_VPN,
+            -> what
+
+            UsqueVpnService.MSG_CLEAR_ALL_DATA,
+            UsqueVpnService.MSG_DISCONNECT,
+            UsqueVpnService.MSG_TILE_TOGGLE,
+            UsqueVpnService.MSG_RETRY,
+            UsqueVpnService.MSG_RECONFIGURE,
+            UsqueVpnService.MSG_APPLY_PER_APP,
+            -> UsqueVpnService.MSG_SNAPSHOT
+
+            else -> null
+        }
+    }
+
+    fun failClear(reason: ConnectionFailure) {
+        resetForDisconnect(reason)
+        clearAcknowledged = false
+        clearing = false
+    }
+
     @Volatile var phase: String = "disconnected"
     var warning: String? = null
     var errorCode: String? = null
@@ -22,10 +67,18 @@ internal class ServiceSnapshotState {
     var downloadedBytes: Long = 0
     var uploadedBytes: Long = 0
     var reconnectCount: Int = 0
-    var networkQualityJson: String? = null
+
+    // Stop logging may read the retiring snapshot off the main thread. Each
+    // sample owns its lazy result so an old reader cannot overwrite a new one.
+    @Volatile private var quality: Lazy<NetworkQualityFields.Encoded?>? = null
+    val networkQualityJson: String? get() = quality?.value?.json
+    val connectionInstanceId: String? get() = quality?.value?.connectionInstanceId
+
     var sessionCongestionControl: String? = null
     var adsRuleRevision: String? = null
     var endpointSource: String? = null
+    var regionHelperCountry: String? = null
+    var regionJson: String? = null
     var dataPlane: String? = null
     var l4Json: String? = null
     var vpnGateJson: String? = null
@@ -123,6 +176,8 @@ internal class ServiceSnapshotState {
         val sessionCongestionControl: String? = null,
         val adsRuleRevision: String? = null,
         val endpointSource: String? = null,
+        val regionHelperCountry: String? = null,
+        val regionJson: String? = null,
         val dataPlane: String? = null,
         val l4Json: String? = null,
         val vpnGateJson: String? = null,
@@ -183,6 +238,8 @@ internal class ServiceSnapshotState {
         const val SESSION_CONGESTION_CONTROL = "session_congestion_control"
         const val ADS_RULE_REVISION = "ads_rule_revision"
         const val ENDPOINT_SOURCE = "endpoint_source"
+        const val REGION_HELPER_COUNTRY = "region_helper_country"
+        const val REGION = "region_json"
         const val DATA_PLANE = "data_plane"
         const val L4 = "l4_json"
         const val VPN_GATE = "vpn_gate_json"
@@ -209,10 +266,12 @@ internal class ServiceSnapshotState {
         downloadedBytes = 0
         uploadedBytes = 0
         reconnectCount = 0
-        networkQualityJson = null
+        quality = null
         sessionCongestionControl = null
         adsRuleRevision = null
         endpointSource = null
+        regionHelperCountry = null
+        regionJson = null
         dataPlane = null
         l4Json = null
         vpnGateJson = null
@@ -350,10 +409,12 @@ internal class ServiceSnapshotState {
         val exitCountry: String? = null,
         val exitCountryCode: String? = null,
         val exitFlagSvg: String? = null,
-        val networkQualityJson: String? = null,
+        val quality: Lazy<NetworkQualityFields.Encoded?>? = null,
         val sessionCongestionControl: String? = null,
         val adsRuleRevision: String? = null,
         val endpointSource: String? = null,
+        val regionHelperCountry: String? = null,
+        val regionJson: String? = null,
         val dataPlane: String? = null,
         val l4Json: String? = null,
         val vpnGateJson: String? = null,
@@ -370,6 +431,18 @@ internal class ServiceSnapshotState {
         transport = source.transport
         addressFamily = source.addressFamily
         endpointSource = source.endpointSource?.takeIf { it in setOf("preset_ipv6", "manual_ipv4_fallback") }
+        regionHelperCountry =
+            source.regionHelperCountry?.takeIf { code ->
+                (phase == "connected" || phase == "degraded") &&
+                    (code.isEmpty() || (code.length == 2 && code.all { it in 'A'..'Z' }))
+            }
+        // A round runs while connecting or reconnecting; its result stays
+        // with the session until the data plane stops.
+        regionJson =
+            RegionStatusFields
+                .decode(source.regionJson)
+                ?.takeIf { phase != "disconnected" }
+                ?.let { JSONObject(it).toString() }
         downloadBytesPerSecond = source.downloadBytesPerSecond.coerceAtLeast(0)
         uploadBytesPerSecond = source.uploadBytesPerSecond.coerceAtLeast(0)
         downloadedBytes = source.downloadedBytes.coerceAtLeast(0)
@@ -380,10 +453,7 @@ internal class ServiceSnapshotState {
         dataPlane = L4StatusFields.mode(source.dataPlane)
         vpnGateJson = VpnGateFields.decodeStatus(source.vpnGateJson)?.let { JSONObject(it).toString() }
         l4Json = source.l4Json?.let { L4StatusFields.decode(it)?.let { counters -> JSONObject(counters).toString() } }
-        networkQualityJson =
-            source.networkQualityJson?.let { value ->
-                NetworkQualityFields.decode(value)?.let { JSONObject(it).toString() }
-            }
+        quality = source.quality
         activeListeners = source.activeListeners
         activeFrontends = source.activeFrontends
         tunnelIpv4Available = source.tunnelIpv4Available
@@ -425,7 +495,15 @@ internal class ServiceSnapshotState {
     }
 
     companion object {
-        fun fromNativeJson(source: JSONObject): NativeSnapshotFields =
+        /** The caller transfers the freshly parsed JNI object and must not mutate it again. */
+        fun fromOwnedNativeJson(source: JSONObject): NativeSnapshotFields = fromNativeJson(source, owned = true)
+
+        fun fromNativeJson(source: JSONObject): NativeSnapshotFields = fromNativeJson(source, owned = false)
+
+        private fun fromNativeJson(
+            source: JSONObject,
+            owned: Boolean,
+        ): NativeSnapshotFields =
             NativeSnapshotFields(
                 phase = source.optString("phase", "error"),
                 warning = source.optNullableString("warning"),
@@ -434,12 +512,23 @@ internal class ServiceSnapshotState {
                 transport = source.optNullableString("transport"),
                 addressFamily = source.optNullableString("address_family"),
                 endpointSource = source.optNullableString("endpoint_source"),
+                regionHelperCountry = source.opt("region_helper_country") as? String,
+                regionJson = RegionStatusFields.encode(source.optJSONObject("region")),
                 downloadBytesPerSecond = source.optLong("download_bytes_per_second", 0),
                 uploadBytesPerSecond = source.optLong("upload_bytes_per_second", 0),
                 downloadedBytes = source.optLong("downloaded_bytes", 0),
                 uploadedBytes = source.optLong("uploaded_bytes", 0),
                 reconnectCount = source.optInt("reconnect_count", 0),
-                networkQualityJson = NetworkQualityFields.encode(source.optJSONObject("network_quality")),
+                // Keep only the newest quality subtree, independent of failure and handoff processing.
+                // Borrowed objects must be isolated immediately, before their owner can modify them.
+                quality =
+                    source.optJSONObject("network_quality")?.let { sample ->
+                        if (owned) {
+                            lazy { NetworkQualityFields.Encoded.from(sample) }
+                        } else {
+                            lazyOf(NetworkQualityFields.Encoded.from(sample))
+                        }
+                    },
                 sessionCongestionControl = CongestionControlSettings.token(source.opt("session_congestion_control")),
                 adsRuleRevision =
                     source
@@ -496,8 +585,24 @@ internal class ServiceSnapshotState {
             )
         }
 
+        private val exitDetails =
+            setOf(
+                "exit_region_no_verified_nodes",
+                "exit_region_directory_unavailable",
+                "exit_region_missing_helper",
+                "exit_region_helper_unavailable",
+                "exit_region_unverified",
+                "exit_region_warp_unavailable",
+                "exit_region_wrong_country",
+                "exit_region_timeout",
+                "exit_region_cleanup",
+                "vpn_gate_no_nodes",
+                "vpn_gate_directory_unavailable",
+            )
+
         private fun safeFailureDetail(value: String): Boolean =
-            ProtonFailureDetail.isSafe(value) ||
+            value in exitDetails ||
+                ProtonFailureDetail.isSafe(value) ||
                 (
                     value.length <= 64 &&
                         FAILURE_DETAIL_PREFIXES.any { prefix ->
@@ -555,6 +660,8 @@ internal class ServiceSnapshotState {
             sessionCongestionControl = sessionCongestionControl,
             adsRuleRevision = adsRuleRevision,
             endpointSource = endpointSource,
+            regionHelperCountry = regionHelperCountry,
+            regionJson = regionJson,
             dataPlane = dataPlane,
             l4Json = l4Json,
             vpnGateJson = vpnGateJson,
@@ -625,6 +732,8 @@ internal class ServiceSnapshotState {
             WireKeys.SESSION_CONGESTION_CONTROL to fields.sessionCongestionControl,
             WireKeys.ADS_RULE_REVISION to fields.adsRuleRevision,
             WireKeys.ENDPOINT_SOURCE to fields.endpointSource,
+            WireKeys.REGION_HELPER_COUNTRY to fields.regionHelperCountry,
+            WireKeys.REGION to fields.regionJson,
             WireKeys.DATA_PLANE to fields.dataPlane,
             WireKeys.L4 to fields.l4Json,
             WireKeys.VPN_GATE to fields.vpnGateJson,
@@ -669,6 +778,8 @@ internal class ServiceSnapshotState {
             putString(WireKeys.TRANSPORT, entries[WireKeys.TRANSPORT] as String?)
             putString(WireKeys.ADDRESS_FAMILY, entries[WireKeys.ADDRESS_FAMILY] as String?)
             putString(WireKeys.ENDPOINT_SOURCE, entries[WireKeys.ENDPOINT_SOURCE] as String?)
+            putString(WireKeys.REGION_HELPER_COUNTRY, entries[WireKeys.REGION_HELPER_COUNTRY] as String?)
+            putString(WireKeys.REGION, entries[WireKeys.REGION] as String?)
             putString(WireKeys.CONNECTED_AT, entries[WireKeys.CONNECTED_AT] as String?)
             putLong(
                 WireKeys.DOWNLOAD_BYTES_PER_SECOND,
@@ -768,6 +879,8 @@ internal class ServiceSnapshotState {
             sessionCongestionControl,
             adsRuleRevision,
             endpointSource,
+            regionHelperCountry,
+            regionJson,
             dataPlane,
             l4Json,
             vpnGateJson,

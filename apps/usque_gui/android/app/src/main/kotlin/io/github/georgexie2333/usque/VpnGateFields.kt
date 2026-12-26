@@ -8,6 +8,27 @@ internal object VpnGateFields {
     fun decodeStatus(raw: String?): Map<String, Any?>? =
         raw?.takeIf { it.length <= 16 * 1024 }?.let { runCatching { status(JSONObject(it)) }.getOrNull() }
 
+    private const val MAX_NODE_COUNT = 64
+
+    private val startupStages =
+        setOf("connecting_warp", "connecting_server", "negotiating", "configuring_network", "reconnecting")
+    private val warpProgress = setOf("connecting", "connected", "reconnecting")
+
+    /** Before TUN attachment only progress labels and node counts may cross the service boundary. */
+    fun startupProgress(snapshot: JSONObject): String? {
+        if (snapshot.optString("phase") == "error") return null
+        val gate = snapshot.optJSONObject("vpn_gate") ?: return null
+        val stage = gate.optString("stage").takeIf { it in startupStages } ?: return null
+        val warp = gate.optString("warp_stage").takeIf { it in warpProgress } ?: return null
+        val progress = JSONObject().put("stage", stage).put("warp_stage", warp)
+        val attempt = gate.optInt("attempt_count")
+        val total = gate.optInt("candidate_count")
+        if (attempt in 1..total && total <= MAX_NODE_COUNT) {
+            progress.put("attempt_count", attempt).put("candidate_count", total)
+        }
+        return progress.toString()
+    }
+
     fun stoppedStatus(source: JSONObject?): String? =
         status(source)
             ?.takeUnless { it["stage"] == "disabled" }
@@ -99,6 +120,9 @@ internal object VpnGateFields {
                 ),
             ).toMutableMap().apply {
                 put("failure", gateFailure(it.opt("failure")))
+                when (val failureSource = it.optString("failure_source")) {
+                    "warp", "proxy_node", "local" -> put("failure_source", failureSource)
+                }
                 put("current_server", it.optJSONObject("current_server")?.let { node -> server(node) })
                 put("current_profile", ChainProfileFields.summary(it.optJSONObject("current_profile")))
                 put(
@@ -128,6 +152,9 @@ internal object VpnGateFields {
                         "address_changed",
                         "protocol",
                         "cleanup",
+                        "no_nodes",
+                        "directory_unavailable",
+                        "unreachable",
                     )
             }
         }
@@ -194,11 +221,15 @@ internal object VpnGateFields {
                 "source_fetched_at",
             ),
         ).toMutableMap().apply {
+            put("region_ipv6_available", source.opt("region_ipv6_available") == true)
             put("servers", List(servers.length()) { server(servers.getJSONObject(it)) })
             put(
                 "countries",
                 List(countries.length()) {
-                    fields(countries.getJSONObject(it), setOf("country_code", "country_name", "server_count"))
+                    fields(
+                        countries.getJSONObject(it),
+                        setOf("country_code", "country_name", "server_count", "verified_count"),
+                    )
                 },
             )
             put("status", status(source.optJSONObject("status")))

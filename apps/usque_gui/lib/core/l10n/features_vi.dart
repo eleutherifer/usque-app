@@ -33,6 +33,7 @@ const Map<String, String> kUiWorkflowVi = <String, String>{
   'discard_changes_body': 'Các chỉnh sửa chưa áp dụng sẽ bị mất.',
   'keep_editing': 'Tiếp tục chỉnh sửa',
   'discard_changes': 'Bỏ thay đổi',
+  'listener_port_conflict': '{protocol} đang dùng cổng {port} ở địa chỉ này.',
   'invalid_port': 'Nhập cổng từ 1 đến 65535.',
   'listener_exposure': 'Địa chỉ trình lắng nghe cho phép truy cập LAN',
   'invalid_ipv4': 'Nhập địa chỉ IPv4 hợp lệ, ví dụ 127.0.0.1.',
@@ -466,6 +467,22 @@ const Map<String, String> kChainVi = <String, String>{
   'file_busy': 'Hộp chọn tệp đang mở.',
   'connected': 'Đã kết nối',
   'connecting': 'Đang kết nối',
+  'connecting_warp': 'Đang kết nối với WARP',
+  'connecting_node': 'Đang kết nối với nút proxy',
+  'configuring_network': 'Đang cấu hình mạng',
+  'reconnecting_warp': 'Đang kết nối lại với WARP',
+  'reconnecting_node': 'Đang kết nối lại với nút proxy',
+  'warp_failed': 'Không thể kết nối với WARP',
+  'node_failed': 'Không thể kết nối với nút proxy',
+  'node_error':
+      'Đã kết nối được với WARP nhưng không thể kết nối với nút proxy. Hãy kiểm tra cấu hình nút hoặc chọn nút khác.',
+  'node_auth_error':
+      'Đã kết nối được với WARP nhưng xác thực tại nút proxy thất bại. Hãy kiểm tra thông tin đăng nhập của nút.',
+  'node_certificate_error':
+      'Đã kết nối được với WARP nhưng không thể xác minh chứng chỉ của nút proxy. Hãy kiểm tra cấu hình nút.',
+  'node_protocol_error':
+      'Đã kết nối được với WARP nhưng không thể thương lượng với nút proxy. Hãy kiểm tra giao thức và cấu hình của nút.',
+  'unknown_chain_error': 'Không thể xác định bước gặp lỗi. Hãy chạy chẩn đoán.',
   'error': 'Kết nối thất bại',
   'no_selection': 'Chưa chọn cấu hình',
   'l4': 'Cấu hình này cần UDP, nhưng L4 không hỗ trợ.',
@@ -486,6 +503,8 @@ const Map<String, String> kChainVi = <String, String>{
       'Hãy chọn cấu hình khác hoặc xóa lựa chọn đã lưu trước khi xóa cấu hình này.',
   'stale_revision': 'Cấu hình đã thay đổi. Hãy làm mới danh sách rồi thử lại.',
   'secure_storage_failed': 'Không đọc hoặc ghi được các cấu hình đã lưu.',
+  'invalid_syntax':
+      'Kiểm tra tiêu đề phần hoặc dùng định dạng “khóa = giá trị”.',
   'invalid_configuration':
       'Cấu hình không hợp lệ hoặc chứa tùy chọn không được hỗ trợ.',
   'looks_like_wireguard':

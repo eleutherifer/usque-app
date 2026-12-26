@@ -17,6 +17,15 @@ The [documentation index](README.md) separates current contracts from historical
 records. [Reliability testing](RELIABILITY_TESTING.md) defines environments and
 evidence requirements; [Release process](RELEASE.md) defines publication.
 
+## Changes since v0.4.0
+
+- [WARP exit region](WARP_EXIT_REGION.md) and [chain proxies](CHAIN_PROXY.md)
+  are one choice of exit: a picker on Home switches between the default exit, a
+  WARP country, saved configurations and VPN Gate countries.
+- [VPN Gate](VPN_GATE.md#country-instead-of-a-server): connect to any working
+  server in a country (schema 31), moving to the next server when one cannot
+  connect or an established one drops.
+
 ## v0.4.0 changes since v0.3.5 (including v0.3.6-beta.1)
 
 - [macOS TUN Agent](MACOS_TUN_AGENT.md): enable production system-wide TUN in
@@ -44,13 +53,19 @@ evidence requirements; [Release process](RELEASE.md) defines publication.
   alongside `SO_RCVBUF` on Windows and Android, batched TUN/proxy uploads across
   all platforms, unpaced Cubic/Reno wire-queue filling, and tiered DIRECT TCP
   socket buffers raising concurrent flow capacity.
-- Platform, chain and diagnostics fixes: Windows recovery journal schema 7,
+- Platform, chain and diagnostics fixes include Windows recovery journal schema
+  7 with [schemas 8 and 9 for additional resources](windows-lifecycle.md#restricted-device-recovery),
   uninstall/upgrade finishing unless WFP cleanup fails, mixed-DPI default window
   sizing; Linux overlay/hardlinked `/usr` and merged `/usr/sbin` (`nft`)
   support, Cinnamon/DDE system proxy, close-to-tray recovery after tray-host
   restart, root/sessionless startup error screen, and fixed Agent rejection
   reason logging; HTTP/SOCKS5 chain hostname passthrough with 4 s DoH budget;
   and proxy-only Network Doctor false-alarm fixes.
+
+- [Windows per-app routing](DESKTOP_PER_APP.md) supports explicitly approved
+  direct traffic for verified desktop executables on a compatible CONNECT-IP
+  VPN. Each connection requires confirmation. Check the platform requirements
+  and validation limits before use.
 
 ## v0.3.5 changes since v0.3.4
 
@@ -193,7 +208,7 @@ the official Proton human-verification page. Desktop UI and engine remain unpriv
 - [x] Implement IPv4/IPv6 Happy Eyeballs scheduling with one winning physical
   endpoint path while keeping CONNECT-IP payload IPv4/IPv6 independent.
 - [x] Model strict endpoint-pin requirements and structured failures.
-- [x] Implement IP.SB dual-stack and geo-location probing interfaces.
+- [x] Look up the exit address and country of each family through Cloudflare's trace endpoint, inside the session's own network.
 - [x] Add log redaction for secret fields and values.
 - [x] Implement Consumer WARP® and WARP License Key registration; retain Secret parsing for stored identities with zeroized temporary buffers. Import and export use the upstream usque `config.json` format; see [config.json import and export](CONFIG_IMPORT_EXPORT.md).
 - [x] Add experimental Zero Trust Access callback exchange, secure provider metadata plus a non-secret profile binding, registered endpoint discovery, and rollback-safe profile commits.

@@ -34,6 +34,8 @@ const Map<String, String> kUiWorkflowId = <String, String>{
   'discard_changes_body': 'Suntingan yang belum diterapkan akan hilang.',
   'keep_editing': 'Lanjutkan mengedit',
   'discard_changes': 'Buang perubahan',
+  'listener_port_conflict':
+      '{protocol} sudah menggunakan port {port} di alamat ini.',
   'invalid_port': 'Masukkan port dari 1 sampai 65535.',
   'listener_exposure': 'Alamat pendengar mengizinkan akses LAN',
   'invalid_ipv4': 'Masukkan alamat IPv4 yang valid, misalnya 127.0.0.1.',
@@ -478,6 +480,23 @@ const Map<String, String> kChainId = <String, String>{
   'file_busy': 'Pemilih berkas sudah terbuka.',
   'connected': 'Terhubung',
   'connecting': 'Menghubungkan',
+  'connecting_warp': 'Menghubungkan ke WARP',
+  'connecting_node': 'Menghubungkan ke simpul proksi',
+  'configuring_network': 'Mengatur jaringan',
+  'reconnecting_warp': 'Menghubungkan ulang ke WARP',
+  'reconnecting_node': 'Menghubungkan ulang ke simpul proksi',
+  'warp_failed': 'Gagal terhubung ke WARP',
+  'node_failed': 'Gagal terhubung ke simpul proksi',
+  'node_error':
+      'Koneksi ke WARP berhasil, tetapi koneksi ke simpul proksi gagal. Periksa pengaturan simpul atau pilih simpul lain.',
+  'node_auth_error':
+      'Koneksi ke WARP berhasil, tetapi autentikasi di simpul proksi gagal. Periksa informasi masuk untuk simpul tersebut.',
+  'node_certificate_error':
+      'Koneksi ke WARP berhasil, tetapi sertifikat simpul proksi tidak dapat diverifikasi. Periksa pengaturan simpul.',
+  'node_protocol_error':
+      'Koneksi ke WARP berhasil, tetapi negosiasi dengan simpul proksi gagal. Periksa protokol dan pengaturan simpul.',
+  'unknown_chain_error':
+      'Tahap yang gagal tidak dapat ditentukan. Jalankan diagnostik.',
   'error': 'Koneksi gagal',
   'no_selection': 'Belum ada konfigurasi yang dipilih',
   'l4': 'Konfigurasi ini memerlukan UDP, yang tidak didukung L4.',
@@ -500,6 +519,7 @@ const Map<String, String> kChainId = <String, String>{
   'stale_revision': 'Konfigurasi berubah. Segarkan daftar, lalu coba lagi.',
   'secure_storage_failed':
       'Konfigurasi tersimpan tidak dapat dibaca atau ditulis.',
+  'invalid_syntax': 'Periksa judul bagian atau gunakan “kunci = nilai”.',
   'invalid_configuration':
       'Konfigurasi tidak valid atau berisi opsi yang tidak didukung.',
   'looks_like_wireguard':

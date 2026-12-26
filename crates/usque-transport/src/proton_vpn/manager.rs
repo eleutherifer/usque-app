@@ -177,13 +177,17 @@ impl Manager {
                     .profile_id
                     .ok_or_else(|| usque_core::proton_vpn::error("missing_profile"))?,
             )?;
-            server_total = record.server_catalog.len();
+            // One named server does not need the pages of the whole list.
+            let mut catalog = record.server_catalog;
+            if let Some(id) = &request.node_id {
+                catalog.retain(|node| &node.id == id);
+            }
+            server_total = catalog.len();
             server_revision = Some(record.catalog_revision);
             if request.offset > server_total {
                 return Err(usque_core::proton_vpn::error("invalid_request"));
             }
-            servers = record
-                .server_catalog
+            servers = catalog
                 .into_iter()
                 .skip(request.offset)
                 .take(usque_core::proton_vpn::CATALOG_PAGE_SIZE)
@@ -271,6 +275,9 @@ impl Manager {
             std::thread::Builder::new()
                 .name("proton-control".into())
                 .spawn(move || {
+                    // Release builds use panic = "abort": a worker panic ends
+                    // the whole process and this fallback runs only in test and
+                    // debug builds. Do not rely on it for production behavior.
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let runtime = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
@@ -343,6 +350,16 @@ impl Manager {
             SessionStore::new(parent, &*self.cipher)
                 .records()
                 .and_then(|mut records| {
+                    let library = usque_core::chain_exit::store::ChainProfileStore::new(
+                        parent,
+                        &*self.cipher,
+                    )
+                    .list()?;
+                    let counts = if request.action == "list" {
+                        super::regions::counts(&records, &library)
+                    } else {
+                        Default::default()
+                    };
                     let mut profiles = Vec::new();
                     while let Some(record) = records.pop() {
                         let mut related = vec![record];
@@ -367,11 +384,6 @@ impl Manager {
                         summary.related_ids = related.iter().map(|record| record.id).collect();
                         profiles.push(summary);
                     }
-                    let library = usque_core::chain_exit::store::ChainProfileStore::new(
-                        parent,
-                        &*self.cipher,
-                    )
-                    .list()?;
                     for profile in &mut profiles {
                         if let Some(summary) = library.iter().find(|item| {
                             item.id == profile.id && item.source == ChainSource::ProtonVpn
@@ -379,15 +391,16 @@ impl Manager {
                             profile.name.clone_from(&summary.name);
                         }
                     }
-                    Ok(profiles)
+                    Ok((profiles, counts))
                 });
-        let (profiles, error) = match catalogue {
-            Ok(profiles) => (profiles, None),
-            Err(failure) => (Vec::new(), Some(failure.reason)),
+        let (profiles, region_counts, error) = match catalogue {
+            Ok((profiles, counts)) => (profiles, counts, None),
+            Err(failure) => (Vec::new(), Default::default(), Some(failure.reason)),
         };
         Ok(Output {
             metadata: Response {
                 job,
+                region_counts,
                 profiles,
                 error,
                 servers,
@@ -509,6 +522,15 @@ pub fn attach(
     cipher: Arc<dyn ProfileCipher>,
     prepared: &mut PreparedProfile,
 ) -> Result<(), ImportError> {
+    attach_checked(parent, cipher, prepared, |_| true)
+}
+
+pub(super) fn attach_checked(
+    parent: &Path,
+    cipher: Arc<dyn ProfileCipher>,
+    prepared: &mut PreparedProfile,
+    eligible: impl FnOnce(&usque_core::proton_vpn::Record) -> bool,
+) -> Result<(), ImportError> {
     let Some(summary) = prepared.summary.as_ref() else {
         return Ok(());
     };
@@ -521,7 +543,10 @@ pub fn attach(
         cipher,
     });
     let record = persistence.load()?;
-    if record.revision != summary.revision || record.node.endpoint != summary.endpoint {
+    if record.revision != summary.revision
+        || record.node.endpoint != summary.endpoint
+        || !eligible(&record)
+    {
         return Err(usque_core::proton_vpn::error("reauthentication_required"));
     }
     let keys = KeyMaterial::from_seed(

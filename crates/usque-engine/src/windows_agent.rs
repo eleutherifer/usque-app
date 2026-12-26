@@ -97,7 +97,9 @@ const STALE_GENERATION_REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
 const AUTOMATIC_RECOVERY_ATTEMPT_LIMIT: u32 = 3;
 
 mod admission;
+mod application;
 mod device_owner;
+mod lan_blocks;
 mod packet_pump;
 mod replacement;
 use packet_pump::start_packet_pumps;
@@ -182,6 +184,75 @@ impl WindowsPhysicalState {
 
 #[async_trait]
 impl SocketProtector for WindowsVpnSocketProtector {
+    async fn tunnel_source(
+        &self,
+        remote: SocketAddr,
+        purpose: usque_transport::PhysicalSocketPurpose,
+        generation: u64,
+    ) -> Result<std::net::IpAddr, String> {
+        let expected = self
+            .egress_generation(generation)?
+            .ok_or(STALE_GENERATION_REASON)?;
+        let info = self
+            .agent
+            .get_physical_network_info(self.operation_id)
+            .await
+            .map_err(|_| STALE_GENERATION_REASON)?;
+        self.observe_physical_snapshot(&info);
+        if expected != info.generation {
+            return Err(STALE_GENERATION_REASON.into());
+        }
+        self.verify_generation(generation, expected)?;
+        let mask = if remote.is_ipv4() { 1 } else { 2 };
+        let mut eligible = info
+            .interfaces
+            .iter()
+            .filter(|iface| iface.address_family_mask & mask != 0);
+        let source = match purpose {
+            usque_transport::PhysicalSocketPurpose::TunnelOrigin => {
+                let link = usque_platform::tunnel::links()
+                    .and_then(|links| usque_platform::tunnel::lan_path(&links, remote))
+                    .map_err(|_| STALE_GENERATION_REASON)?;
+                eligible
+                    .any(|iface| iface.interface_index == link.index)
+                    .then_some(link.address)
+            }
+            usque_transport::PhysicalSocketPurpose::TunnelEdge
+                if usque_platform::tunnel_edges().contains(&remote) =>
+            {
+                eligible.find_map(|iface| {
+                    usque_platform::tunnel::physical_source(iface.interface_index, remote).ok()
+                })
+            }
+            _ => None,
+        };
+        source.ok_or_else(|| "Tunnel source unavailable".to_owned())
+    }
+
+    async fn protect_tunnel_generation(
+        &self,
+        socket: SocketHandle,
+        remote: SocketAddr,
+        protocol: DirectProtocol,
+        generation: u64,
+        purpose: usque_transport::PhysicalSocketPurpose,
+    ) -> Result<DirectEgressLease, String> {
+        let purpose = match purpose {
+            usque_transport::PhysicalSocketPurpose::TunnelEdge => {
+                agent_v1::DirectEgressPurpose::TunnelEdge
+            }
+            usque_transport::PhysicalSocketPurpose::TunnelOrigin => {
+                agent_v1::DirectEgressPurpose::TunnelOrigin
+            }
+            _ => return Err("invalid Tunnel egress purpose".into()),
+        };
+        if self.proxy_mode.load(Ordering::Acquire) {
+            return Err(STALE_GENERATION_REASON.into());
+        }
+        self.protect_target_generation(socket, remote, protocol, generation, purpose)
+            .await
+    }
+
     fn subscribe_physical_network(
         &self,
     ) -> Option<tokio::sync::watch::Receiver<PhysicalNetworkSnapshot>> {
@@ -230,6 +301,23 @@ impl SocketProtector for WindowsVpnSocketProtector {
             agent_v1::DirectEgressPurpose::Unspecified,
         )
         .await
+    }
+
+    async fn protect_region_generation(
+        &self,
+        socket: SocketHandle,
+        remote: SocketAddr,
+        protocol: DirectProtocol,
+        generation: u64,
+        dns: bool,
+    ) -> Result<DirectEgressLease, String> {
+        let purpose = if dns {
+            agent_v1::DirectEgressPurpose::RegionDns
+        } else {
+            agent_v1::DirectEgressPurpose::RegionHelper
+        };
+        self.protect_target_generation(socket, remote, protocol, generation, purpose)
+            .await
     }
 
     async fn protect_masque_endpoint_generation(
@@ -298,27 +386,18 @@ impl SocketProtector for WindowsVpnSocketProtector {
         candidates: &[SocketAddr],
         expected_generation: u64,
     ) -> Result<(), String> {
-        if self.proxy_mode.load(Ordering::Acquire) {
-            return NoopSocketProtector
-                .authorize_endpoint_preset_candidates(host, candidates, expected_generation)
-                .await;
-        }
-        if self.preset_hostname.as_deref() != Some(host) {
-            return Err("preset hostname does not match the active policy".to_owned());
-        }
-        let generation = self
-            .egress_generation(expected_generation)?
-            .ok_or_else(|| STALE_GENERATION_REASON.to_owned())?;
-        if let Err(error) = self
-            .agent
-            .set_preset_endpoint_candidates(self.operation_id, host, candidates, generation)
+        self.publish_preset_batch(host, candidates, expected_generation, false)
             .await
-        {
-            return Err(self
-                .handle_socket_setup_error("AUTHORIZE_PRESET_ENDPOINTS", error)
-                .await);
-        }
-        self.verify_generation(expected_generation, generation)
+    }
+
+    async fn authorize_region_preset_candidates(
+        &self,
+        host: &str,
+        candidates: &[SocketAddr],
+        expected_generation: u64,
+    ) -> Result<(), String> {
+        self.publish_preset_batch(host, candidates, expected_generation, true)
+            .await
     }
 
     async fn resolve_endpoint_preset(
@@ -525,6 +604,41 @@ impl SocketProtector for WindowsVpnSocketProtector {
 }
 
 impl WindowsVpnSocketProtector {
+    async fn publish_preset_batch(
+        &self,
+        host: &str,
+        candidates: &[SocketAddr],
+        expected_generation: u64,
+        region_helper: bool,
+    ) -> Result<(), String> {
+        if self.proxy_mode.load(Ordering::Acquire) {
+            return NoopSocketProtector
+                .authorize_endpoint_preset_candidates(host, candidates, expected_generation)
+                .await;
+        }
+        if !region_helper && self.preset_hostname.as_deref() != Some(host) {
+            return Err("preset hostname does not match the active policy".to_owned());
+        }
+        let generation = self
+            .egress_generation(expected_generation)?
+            .ok_or_else(|| STALE_GENERATION_REASON.to_owned())?;
+        if let Err(error) = self
+            .agent
+            .set_preset_endpoint_candidates(
+                self.operation_id,
+                host,
+                candidates,
+                generation,
+                region_helper,
+            )
+            .await
+        {
+            return Err(self
+                .handle_socket_setup_error("AUTHORIZE_PRESET_ENDPOINTS", error)
+                .await);
+        }
+        self.verify_generation(expected_generation, generation)
+    }
     /// Only an acknowledged, fully closed Agent transaction may release the
     /// VPN binding policy. A failed rollback must keep exact-egress checks.
     fn complete_proxy_detach(
@@ -573,7 +687,21 @@ impl WindowsVpnSocketProtector {
         expected_generation: u64,
         purpose: agent_v1::DirectEgressPurpose,
     ) -> Result<DirectEgressLease, String> {
+        let local = if matches!(
+            purpose,
+            agent_v1::DirectEgressPurpose::TunnelEdge | agent_v1::DirectEgressPurpose::TunnelOrigin
+        ) {
+            Some(
+                usque_platform::tunnel::bound_endpoint(socket.value() as usize)
+                    .map_err(|_| STALE_GENERATION_REASON)?,
+            )
+        } else {
+            None
+        };
         let Some(agent_generation) = self.egress_generation(expected_generation)? else {
+            if local.is_some() {
+                return Err(STALE_GENERATION_REASON.into());
+            }
             return NoopSocketProtector
                 .protect_for_target_generation(socket, remote, protocol, expected_generation)
                 .await;
@@ -585,18 +713,23 @@ impl WindowsVpnSocketProtector {
                 remote,
                 protocol,
                 agent_generation,
-                purpose,
+                (purpose, local),
             )
             .await
         {
             Ok(acquired) => acquired,
             Err(error) => {
                 return Err(self
-                    .handle_socket_setup_error("ACQUIRE_DIRECT_EGRESS", error)
+                    .handle_lease_setup_error("ACQUIRE_DIRECT_EGRESS", error, expected_generation)
                     .await);
             }
         };
         self.verify_generation(expected_generation, agent_generation)?;
+        if local.is_some_and(|endpoint| {
+            usque_platform::tunnel::bound_endpoint(socket.value() as usize).ok() != Some(endpoint)
+        }) {
+            return Err(STALE_GENERATION_REASON.into());
+        }
         bind_socket_to_interface(socket, remote, lease.interface_index)?;
         self.finish_direct_egress(
             pipe,
@@ -635,7 +768,7 @@ impl WindowsVpnSocketProtector {
             Err(error) => {
                 drop(pipe);
                 return Err(self
-                    .handle_socket_setup_error("VERIFY_PHYSICAL_NETWORK", error)
+                    .handle_lease_setup_error("VERIFY_PHYSICAL_NETWORK", error, expected_generation)
                     .await);
             }
         };
@@ -649,6 +782,19 @@ impl WindowsVpnSocketProtector {
             return Err(STALE_GENERATION_REASON.to_owned());
         }
         self.verify_generation(expected_generation, agent_generation)?;
+        if matches!(
+            purpose,
+            agent_v1::DirectEgressPurpose::Unspecified
+                | agent_v1::DirectEgressPurpose::TunnelEdge
+                | agent_v1::DirectEgressPurpose::TunnelOrigin
+        ) {
+            // The generation readback above was the last request on this
+            // dedicated pipe. Only the restricted pump polls for revocation.
+            return Ok(DirectEgressLease::hold_monitored_for_generation(
+                expected_generation,
+                move |cx| poll_direct_lease_loss(&mut pipe, cx),
+            ));
+        }
         Ok(DirectEgressLease::hold_for_generation(
             pipe,
             expected_generation,
@@ -768,6 +914,30 @@ impl WindowsVpnSocketProtector {
             }
             Err(_) => {}
         }
+    }
+
+    async fn handle_lease_setup_error(
+        &self,
+        stage: &'static str,
+        error: WindowsVpnError,
+        expected: u64,
+    ) -> String {
+        // A topology change can revoke the pipe during the readback that
+        // discovered it. Never retry the mutation or authorize that socket.
+        // Preserve a genuine transport failure if the snapshot hasn't changed.
+        if matches!(&error, WindowsVpnError::Io(e) if matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+        )) {
+            self.refresh_physical_snapshot_after_stale().await;
+            if self.egress_generation(expected).is_err() {
+                return STALE_GENERATION_REASON.to_owned();
+            }
+        }
+        self.handle_socket_setup_error(stage, error).await
     }
 
     async fn handle_socket_setup_error(
@@ -945,13 +1115,12 @@ impl SocketProtector for WindowsProbeSocketProtector {
 }
 
 fn validate_proxy_detach_state(state: &AgentState) -> Result<(), WindowsVpnError> {
-    if state.phase != agent_v1::AgentPhase::Clean as i32 || state.packet_session_active {
-        return Err(WindowsVpnError::RecoveryRequired {
-            phase: state.phase,
-            operation_id: state.operation_id.clone(),
-        });
-    }
-    Ok(())
+    // This acknowledgement also releases the socket protector. Apply the
+    // same requirements to the first rollback and every subsequent read.
+    require_recovered_state(state).map_err(|_| WindowsVpnError::RecoveryRequired {
+        phase: state.phase,
+        operation_id: state.operation_id.clone(),
+    })
 }
 
 fn require_open_vpn_transaction(open: bool, operation_id: Uuid) -> Result<(), WindowsVpnError> {
@@ -1131,6 +1300,25 @@ fn bind_socket_to_interface(
     }
 }
 
+/// The lease pipe is silent while valid. EOF, unexpected bytes and errors
+/// all invalidate it. The owning flow retains the pipe until socket close.
+fn poll_direct_lease_loss(
+    pipe: &mut (impl tokio::io::AsyncRead + Unpin),
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<()> {
+    // A cooperative yield is also Pending. Do not mistake it for a silent
+    // pipe before issuing socket I/O. Exempt exactly one one-byte probe.
+    let probe = std::future::poll_fn(|cx| {
+        tokio::io::AsyncRead::poll_read(
+            std::pin::Pin::new(&mut *pipe),
+            cx,
+            &mut tokio::io::ReadBuf::new(&mut [0; 1]),
+        )
+        .map(|_| ())
+    });
+    std::pin::pin!(tokio::task::unconstrained(probe)).poll(cx)
+}
+
 fn direct_egress_interface_matches(
     interface: &agent_v1::PhysicalInterface,
     lease: &agent_v1::DirectEgressLease,
@@ -1152,8 +1340,10 @@ fn direct_egress_interface_matches(
     let dns_lookup = matches!(
         purpose,
         agent_v1::DirectEgressPurpose::PresetDns | agent_v1::DirectEgressPurpose::HostnameDns
-    ) || purpose == agent_v1::DirectEgressPurpose::EndpointProbe
-        && remote.port() == 53
+    ) || matches!(
+        purpose,
+        agent_v1::DirectEgressPurpose::EndpointProbe | agent_v1::DirectEgressPurpose::RegionDns
+    ) && remote.port() == 53
         && names_dns_server;
     if !dns_lookup {
         return interface.address_family_mask & if remote.is_ipv4() { 1 } else { 2 } != 0;
@@ -1475,7 +1665,17 @@ pub(crate) struct WindowsVpnRuntime {
     bootstrap: Option<WarpBootstrap>,
     // Present when this runtime created the VPN-bound MASQUE protector.
     socket_protector: Option<Arc<WindowsVpnSocketProtector>>,
+    applications: application::Slot,
     connected_tun_probe_supported: bool,
+}
+
+/// Inputs bound to one protected start, including its own progress channel.
+pub(crate) struct ProtectedStart<'a> {
+    pub profile: &'a Profile,
+    pub identity: MasqueTlsIdentity,
+    pub refresher: Arc<dyn EndpointPinRefresher>,
+    pub policy: Arc<GeoDirectPolicy>,
+    pub gate: usque_transport::VpnGateStart,
 }
 
 struct WarpBootstrap {
@@ -1483,6 +1683,17 @@ struct WarpBootstrap {
     refresher: Arc<dyn EndpointPinRefresher>,
     registration_api: Vec<SocketAddr>,
     status: usque_core::vpngate::GateStatus,
+}
+
+/// A platform setup failure can happen before either hop is attempted.
+/// Do not reuse the previous session's transport error during a replacement.
+fn pending_chain_status(
+    selected: Option<&usque_transport::GateSelection>,
+) -> usque_core::vpngate::GateStatus {
+    usque_core::vpngate::GateStatus {
+        failure_source: Some(usque_core::vpngate::GateFailureSource::Local),
+        ..usque_transport::GateSelection::pending_status(selected)
+    }
 }
 
 #[derive(Clone)]
@@ -1577,13 +1788,13 @@ impl WindowsVpnRuntime {
         error: &TransportError,
     ) -> Self {
         let failure = error.failure(None, None);
-        bootstrap.status.failure = Some(match error {
+        let reason = match error {
             TransportError::VpnGate(reason) => *reason,
             _ if !failure.retryable => usque_core::vpngate::GateFailure::Configuration,
             _ => usque_core::vpngate::GateFailure::Transport,
-        });
-        bootstrap.status.stage = usque_core::vpngate::GateStage::Error;
-        bootstrap.status.warp_stage = Some("error".into());
+        };
+        bootstrap.status.mark_error(reason, None);
+        bootstrap.status.warp_stage = Some("disconnected".into());
         let path = RuntimePath {
             transport: failure.transport.unwrap_or(usque_core::Transport::Http2),
             endpoint_family: failure
@@ -1624,6 +1835,7 @@ impl WindowsVpnRuntime {
             tunnel: None,
             bootstrap: Some(bootstrap),
             socket_protector: protector,
+            applications: Default::default(),
             connected_tun_probe_supported: false,
         }
     }
@@ -1665,9 +1877,6 @@ impl WindowsVpnRuntime {
                 Uuid::parse_str(owned_id).map_err(|_| WindowsVpnError::InvalidAgentOperationId)?;
             let registration_api =
                 replacement::state_bootstrap_candidates(&state).unwrap_or_default();
-            let status = gate
-                .status
-                .unwrap_or_else(|| watch::channel(Default::default()).0);
             let mut runtime = Self::blocked_chain(
                 agent,
                 operation_id,
@@ -1676,14 +1885,14 @@ impl WindowsVpnRuntime {
                     identity: identity.clone(),
                     refresher: pin_refresher.clone(),
                     registration_api,
-                    status: status.borrow().clone(),
+                    status: pending_chain_status(gate.selected.as_ref()),
                 },
                 None,
                 &TransportError::TunnelClosed,
             );
             runtime.held_failure = true;
             let pending = replacement::pending_replacement(&state)?;
-            let mut requested_plan = tunnel_plan(
+            let requested_plan = replacement::replacement_plan(
                 profile,
                 &identity,
                 &runtime
@@ -1691,10 +1900,7 @@ impl WindowsVpnRuntime {
                     .as_ref()
                     .expect("bootstrap")
                     .registration_api,
-                geo_enabled,
             );
-            requested_plan.vpn_chain = true;
-            requested_plan.defer_network_configuration = true;
             // Adopt a surviving guard before any fallible device/capability
             // step. A fresh request likewise retains the old applied policy
             // until the Agent can acknowledge its successor.
@@ -1708,28 +1914,27 @@ impl WindowsVpnRuntime {
                 expected_journal_generation: state.journal_generation,
                 plan: pending
                     .and_then(|r| r.target_plan.as_deref().cloned())
-                    .or_else(|| Some(replacement::canonical_plan(requested_plan))),
+                    .or(Some(requested_plan)),
                 ..Default::default()
             });
             // Even an unknown RPC outcome must retain the object that owns the
             // requested replacement identity. Explicit disconnect can inspect
             // and abort only that exact request; ordinary recovery is forbidden.
             if let Err(error) = Box::pin(runtime.replace_protected_connection(
-                profile,
-                identity,
-                pin_refresher,
-                geo_policy,
-                gate.selected,
-                status,
-                &startup_cancel,
+                ProtectedStart {
+                    profile,
+                    identity,
+                    refresher: pin_refresher,
+                    policy: geo_policy,
+                    gate,
+                },
                 device,
             ))
             .await
             {
                 if let Some(bootstrap) = runtime.bootstrap.as_mut() {
-                    bootstrap.status.stage = usque_core::vpngate::GateStage::Error;
-                    bootstrap.status.failure = Some(error.gate_failure());
-                    bootstrap.status.warp_stage = Some("error".into());
+                    bootstrap.status.mark_error(error.gate_failure(), None);
+                    bootstrap.status.warp_stage = Some("disconnected".into());
                 }
                 runtime.startup_error = Some(error);
             }
@@ -1788,13 +1993,7 @@ impl WindowsVpnRuntime {
             identity: identity.clone(),
             refresher: pin_refresher.clone(),
             registration_api: registration_api.clone(),
-            status: usque_core::vpngate::GateStatus {
-                stage: usque_core::vpngate::GateStage::Error,
-                warp_stage: Some("error".into()),
-                current_server: gate.selected.as_ref().map(|(server, _)| server.clone()),
-                failure: Some(usque_core::vpngate::GateFailure::Transport),
-                ..Default::default()
-            },
+            status: pending_chain_status(gate.selected.as_ref()),
         });
         let preparation = prepare_vpn_protector(&agent, operation_id, registration_api, profile);
         let preparation = if profile.chain_enabled() {
@@ -1827,6 +2026,7 @@ impl WindowsVpnRuntime {
         };
         let transport_protector: Arc<dyn SocketProtector> = protector.clone();
 
+        let progress = gate.status.clone();
         let startup = Box::pin(DataPlaneRuntime::start_with_vpngate(
             profile,
             identity,
@@ -1843,7 +2043,12 @@ impl WindowsVpnRuntime {
         let mut tunnel = match startup {
             Ok(tunnel) => tunnel,
             Err(error) => {
-                if let Some(bootstrap) = bootstrap {
+                if let Some(mut bootstrap) = bootstrap {
+                    // Only the transport which attempted these hops knows where it failed.
+                    bootstrap.status = progress
+                        .as_ref()
+                        .map(|tx| tx.borrow().clone())
+                        .unwrap_or_default();
                     return Ok(Self::blocked_chain(
                         agent,
                         operation_id,
@@ -1908,6 +2113,7 @@ impl WindowsVpnRuntime {
                 tunnel: Some(tunnel),
                 bootstrap: None,
                 socket_protector: Some(protector),
+                applications: application::Slot::negotiated(&capabilities),
                 connected_tun_probe_supported: capabilities.connected_endpoint_probe_leases,
             };
             if runtime.gate_status().stage != usque_core::vpngate::GateStage::Error {
@@ -1920,17 +2126,18 @@ impl WindowsVpnRuntime {
         match bind_agent_session(
             profile,
             tunnel,
-            agent,
-            operation_id,
-            resuming,
-            startup_lease,
+            AgentSession {
+                agent,
+                operation_id,
+                resuming,
+                startup_lease,
+                capabilities: &capabilities,
+            },
         )
         .await
         {
             Ok(mut runtime) => {
                 runtime.socket_protector = Some(protector);
-                runtime.connected_tun_probe_supported =
-                    capabilities.connected_endpoint_probe_leases;
                 Ok(runtime)
             }
             Err((mut tunnel, error)) => {
@@ -1950,10 +2157,6 @@ impl WindowsVpnRuntime {
         }
     }
 
-    pub(crate) fn set_continuous_connection(&self, enabled: bool) {
-        self.monitor.tunnel.set_continuous_connection(enabled);
-    }
-
     pub(crate) fn health(&self) -> RuntimeHealth {
         if let Some(tunnel) = &self.tunnel {
             let health = tunnel.health();
@@ -1970,6 +2173,10 @@ impl WindowsVpnRuntime {
 
     pub(crate) fn statistics(&self) -> TrafficSnapshot {
         self.monitor.statistics()
+    }
+
+    pub(crate) fn region_helper_country(&self) -> Option<String> {
+        self.monitor.tunnel.region_helper_country()
     }
 
     pub(crate) fn connection_timeline(&self) -> ConnectionTimelineSnapshot {
@@ -2082,6 +2289,7 @@ impl WindowsVpnRuntime {
         &mut self,
         update: usque_transport::PreparedTrafficPolicyUpdate,
     ) -> Result<(), WindowsVpnError> {
+        self.applications.invalidate();
         require_open_vpn_transaction(self.transaction_open, self.operation_id)?;
         Ok(self
             .tunnel
@@ -2094,6 +2302,7 @@ impl WindowsVpnRuntime {
         &mut self,
         disable_quic: bool,
     ) -> Result<(), WindowsVpnError> {
+        self.applications.invalidate();
         require_open_vpn_transaction(self.transaction_open, self.operation_id)?;
         self.tunnel
             .as_mut()
@@ -2106,6 +2315,7 @@ impl WindowsVpnRuntime {
         &mut self,
         profile: &Profile,
     ) -> Result<(), WindowsVpnError> {
+        self.applications.stop().await?;
         require_open_vpn_transaction(self.transaction_open, self.operation_id)?;
         let tunnel = self
             .tunnel
@@ -2121,24 +2331,39 @@ impl WindowsVpnRuntime {
     pub(crate) async fn replace_gate(
         &mut self,
         profile: &Profile,
-        selected: Option<(
-            usque_core::vpngate::ServerSummary,
-            usque_core::vpngate::PreparedProfile,
-        )>,
         policy: Arc<GeoDirectPolicy>,
-        status: watch::Sender<usque_core::vpngate::GateStatus>,
-        startup_cancel: &CancellationToken,
+        mut gate: usque_transport::VpnGateStart,
     ) -> Result<(), WindowsVpnError> {
-        let deadline =
-            tokio::time::Instant::now() + usque_core::endpoint_connection_budget(profile);
+        let deadline = *gate.deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + usque_core::endpoint_connection_budget(profile)
+        });
+        let startup_cancel = gate.cancellation.clone();
+        let status = gate
+            .status
+            .get_or_insert_with(|| watch::channel(Default::default()).0)
+            .clone();
         self.quiesce_final();
         require_open_vpn_transaction(self.transaction_open, self.operation_id)?;
-        self.agent.begin_chain_transition(self.operation_id).await?;
+        if self.replacement_request.is_some() && !profile.chain_enabled() {
+            if self.bootstrap.is_none() {
+                return Err(WindowsVpnError::RecoveryConflict);
+            }
+            replacement::verify_warp_preparation(
+                &self.agent.get_state().await?,
+                self.operation_id,
+                self.replacement_request.as_ref(),
+            )?;
+        } else if profile.active_region().is_some() {
+            return Err(WindowsVpnError::RecoveryConflict);
+        } else {
+            self.agent.begin_chain_transition(self.operation_id).await?;
+        }
         self.stop_packet_pumps().await;
         if self.mapping.is_some() {
             self.agent.close_packet_session(self.operation_id).await?;
         }
-        if let Some(bootstrap) = &self.bootstrap {
+        if let Some(bootstrap) = &mut self.bootstrap {
+            bootstrap.status = pending_chain_status(gate.selected.as_ref());
             if self.socket_protector.is_none() {
                 self.socket_protector = Some(
                     prepare_vpn_protector(
@@ -2161,21 +2386,18 @@ impl WindowsVpnRuntime {
                 protector,
                 Some(bootstrap.refresher.clone()),
                 policy,
-                usque_transport::VpnGateStart {
-                    continuous: self.monitor.tunnel.continuous_connection(),
-                    selected,
-                    status: Some(status),
-                    cancellation: startup_cancel.clone(),
-                    deadline: Some(deadline),
-                },
+                gate,
             ));
             let tunnel =
-                await_prepared_gate_startup(startup_cancel, &mut self.startup_lease, startup)
-                    .await?;
+                await_prepared_gate_startup(&startup_cancel, &mut self.startup_lease, startup)
+                    .await
+                    .inspect_err(|_| {
+                        bootstrap.status = status.borrow().clone();
+                    })?;
             self.monitor.tunnel = tunnel.monitor();
             self.tunnel = Some(tunnel);
             self.bootstrap = None;
-            return self.finish_chain_network(profile, startup_cancel).await;
+            return self.finish_chain_network(profile, &startup_cancel).await;
         }
         let tunnel = self
             .tunnel
@@ -2183,7 +2405,14 @@ impl WindowsVpnRuntime {
             .ok_or(WindowsVpnError::MissingMasqueRuntime)?;
         tunnel.detach_tun();
         if let Err(error) = tunnel
-            .replace_gate_before(profile, selected, policy, status, startup_cancel, deadline)
+            .replace_gate_before(
+                profile,
+                gate.selected,
+                policy,
+                status,
+                &startup_cancel,
+                deadline,
+            )
             .await
         {
             let reason = match &error {
@@ -2193,7 +2422,7 @@ impl WindowsVpnRuntime {
             tunnel.fail_gate(reason).await;
             return Err(error.into());
         }
-        self.finish_chain_network(profile, startup_cancel).await
+        self.finish_chain_network(profile, &startup_cancel).await
     }
 
     /// Retain the operation's guard and underlay on every finalization failure.
@@ -2227,6 +2456,15 @@ impl WindowsVpnRuntime {
             }
             // Use the immutable bootstrap policy recorded for this operation.
             let agent_state = self.agent.get_state().await?;
+            let warp_prepared = self.replacement_request.is_some() && !profile.chain_enabled();
+            if warp_prepared {
+                replacement::verify_warp_preparation(
+                    &agent_state,
+                    self.operation_id,
+                    self.replacement_request.as_ref(),
+                )?;
+            }
+            let generation = agent_state.journal_generation;
             let mut plan = *agent_state
                 .plan
                 .ok_or(WindowsVpnError::MissingMasqueRuntime)?;
@@ -2237,16 +2475,30 @@ impl WindowsVpnRuntime {
                 &[],
                 true,
             );
-            plan.assigned_ipv4 = final_values.assigned_ipv4;
-            plan.assigned_ipv6 = final_values.assigned_ipv6;
-            plan.dns_servers = final_values.dns_servers;
-            plan.split_dns = final_values.split_dns;
-            plan.mtu = final_values.mtu;
-            plan.defer_network_configuration = false;
-            let prepared = self
-                .agent
-                .finalize_tunnel(self.operation_id, plan.clone())
-                .await?;
+            let prepared_generation = if warp_prepared {
+                // WARP uses its original assignment. Never install
+                // a helper's network or change its bootstrap permissions.
+                if plan.assigned_ipv4 != final_values.assigned_ipv4
+                    || plan.assigned_ipv6 != final_values.assigned_ipv6
+                    || plan.dns_servers != final_values.dns_servers
+                    || plan.split_dns != final_values.split_dns
+                    || plan.mtu != final_values.mtu
+                {
+                    return Err(WindowsVpnError::RecoveryConflict);
+                }
+                generation
+            } else {
+                plan.assigned_ipv4 = final_values.assigned_ipv4;
+                plan.assigned_ipv6 = final_values.assigned_ipv6;
+                plan.dns_servers = final_values.dns_servers;
+                plan.split_dns = final_values.split_dns;
+                plan.mtu = final_values.mtu;
+                plan.defer_network_configuration = false;
+                self.agent
+                    .finalize_tunnel(self.operation_id, plan.clone())
+                    .await?
+                    .journal_generation
+            };
             let io = tunnel.attach_tun()?;
             let handles = self
                 .agent
@@ -2254,6 +2506,9 @@ impl WindowsVpnRuntime {
                 .await?;
             let mapping = Arc::new(PacketSessionMapping::attach(handles)?);
             self.mapping = Some(mapping.clone());
+            self.agent
+                .install_lan_blocks(self.operation_id, profile)
+                .await?;
             self.cancellation = self.lifetime.child_token();
             self.pump_failure_tx.send_replace(None);
             self.monitor.tunnel = tunnel.monitor();
@@ -2264,7 +2519,7 @@ impl WindowsVpnRuntime {
                 self.cancellation.clone(),
                 self.pump_failure_tx.clone(),
             );
-            unacknowledged_commit = Some((prepared.journal_generation, plan));
+            unacknowledged_commit = Some((prepared_generation, plan));
             let reply = self.agent.commit(self.operation_id).await;
             if !matches!(&reply, Err(error) if error.commit_reply_unknown()) {
                 unacknowledged_commit = None;
@@ -2345,7 +2600,11 @@ impl WindowsVpnRuntime {
                 self.protection_committed |= self.target_committed;
             }
             let reason = error.gate_failure();
-            tunnel.fail_gate(reason).await;
+            if matches!(error, WindowsVpnError::Transport(_)) {
+                tunnel.fail_gate(reason).await;
+            } else {
+                tunnel.fail_local_gate(reason).await;
+            }
             let path = tunnel.path();
             self.pump_failure_tx.send_replace(Some(match error {
                 WindowsVpnError::Transport(error) => {
@@ -2386,7 +2645,8 @@ impl WindowsVpnRuntime {
             tunnel.fail_gate(reason).await;
         }
         if let Some(bootstrap) = &mut self.bootstrap {
-            bootstrap.status.failure = Some(reason);
+            bootstrap.status.mark_error(reason, None);
+            bootstrap.status.warp_stage = Some("disconnected".into());
         }
     }
 
@@ -2454,6 +2714,9 @@ impl WindowsVpnRuntime {
             };
             plan.preset_endpoint_policy = Some(preset_policy(profile, region.hostname(tier)));
         }
+        if let Some(tier) = tunnel.endpoint_preset_tier() {
+            crate::desktop_tunnel_plan::apply_smart_preset(&mut plan, profile, tier);
+        }
         let startup_lease = match agent
             .prepare(operation_id, plan, &device_lease, state.journal_generation)
             .await
@@ -2472,14 +2735,16 @@ impl WindowsVpnRuntime {
         let mut runtime = bind_agent_session(
             profile,
             tunnel,
-            agent,
-            operation_id,
-            false,
-            Some(startup_lease),
+            AgentSession {
+                agent,
+                operation_id,
+                resuming: false,
+                startup_lease: Some(startup_lease),
+                capabilities: &capabilities,
+            },
         )
         .await?;
         runtime.socket_protector = probe_protector;
-        runtime.connected_tun_probe_supported = capabilities.connected_endpoint_probe_leases;
         Ok(runtime)
     }
 
@@ -2551,8 +2816,12 @@ impl WindowsVpnRuntime {
         self.system_proxy.is_some()
     }
 
-    pub(crate) fn requires_agent_reattach(&self) -> bool {
+    pub(crate) fn agent_disconnected(&self) -> bool {
         self.monitor.agent_disconnected()
+    }
+
+    pub(crate) fn requires_agent_reattach(&self) -> bool {
+        self.agent_disconnected()
             && self
                 .system_proxy
                 .as_ref()
@@ -2616,16 +2885,24 @@ impl WindowsVpnRuntime {
         }
         let current_state = if self.transaction_open {
             let state = self.agent.get_state().await?;
-            if self
-                .shutdown_replacement
-                .as_deref()
-                .is_some_and(|expected| {
-                    replacement::abort_completed(
-                        &state,
-                        expected,
-                        expected.source_journal_generation,
-                    )
-                })
+            // An automatic retry can finish a failed ordinary rollback before
+            // the next explicit Stop. Do not replay it against a new session.
+            // A retained replacement still needs its exact abort proof.
+            let ordinary_recovered = self.shutdown_replacement.is_none()
+                && self.replacement_request.is_none()
+                && !self.handoff_intent
+                && platform_state_clean(&state);
+            if ordinary_recovered
+                || self
+                    .shutdown_replacement
+                    .as_deref()
+                    .is_some_and(|expected| {
+                        replacement::abort_completed(
+                            &state,
+                            expected,
+                            expected.source_journal_generation,
+                        )
+                    })
             {
                 self.transaction_open = false;
                 self.handoff_intent = false;
@@ -2716,6 +2993,10 @@ impl WindowsVpnRuntime {
     async fn stop_packet_pumps(&mut self) {
         // Hot TUN detach must keep the shared MASQUE/proxy runtime alive.
         self.cancel_packet_pumps();
+        // A full Agent rollback also verifies any already interrupted lease.
+        if self.applications.stop().await.is_err() {
+            tracing::warn!("application ingress requires primary cleanup");
+        }
         stop_tasks(&mut self.tasks).await;
     }
 }
@@ -2734,7 +3015,20 @@ async fn rollback_startup(
     operation_id: Uuid,
     reason: &'static str,
 ) -> Result<(), WindowsVpnError> {
-    agent.rollback(operation_id, reason).await.map(|_| ())
+    let result = agent.rollback(operation_id, reason).await;
+    // CommitTunnel can fail after the Agent has already restored the transaction
+    // and cleared its operation ID. A second rollback then reports a mismatch.
+    // Only a fresh, fully clean snapshot can resolve that ambiguous reply.
+    if reason == "COMMIT_FAILED"
+        && matches!(&result, Err(WindowsVpnError::Remote { code, .. }) if code == "AGENT_OPERATION_FAILED")
+        && agent
+            .get_state()
+            .await
+            .is_ok_and(|state| platform_state_clean(&state))
+    {
+        return Ok(());
+    }
+    result.map(|_| ())
 }
 
 async fn prepare_hot_attach_probe_protector(
@@ -2887,14 +3181,26 @@ pub(crate) fn loopback_http_listener(listeners: &[SocketAddr]) -> Option<SocketA
         })
 }
 
-async fn bind_agent_session(
-    profile: &Profile,
-    mut tunnel: DataPlaneRuntime,
+struct AgentSession<'a> {
     agent: WindowsAgentClient,
     operation_id: Uuid,
     resuming: bool,
     startup_lease: Option<NamedPipeClient>,
+    capabilities: &'a AgentCapabilities,
+}
+
+async fn bind_agent_session(
+    profile: &Profile,
+    mut tunnel: DataPlaneRuntime,
+    session: AgentSession<'_>,
 ) -> Result<WindowsVpnRuntime, (DataPlaneRuntime, WindowsVpnError)> {
+    let AgentSession {
+        agent,
+        operation_id,
+        resuming,
+        startup_lease,
+        capabilities,
+    } = session;
     let tun_io = match tunnel.attach_tun() {
         Ok(tun_io) => tun_io,
         Err(error) => {
@@ -2947,6 +3253,15 @@ async fn bind_agent_session(
         }
     };
 
+    if let Err(error) = agent.install_lan_blocks(operation_id, profile).await {
+        mapping.signal_shutdown();
+        tunnel.detach_tun();
+        if resuming {
+            let _ = agent.close_packet_session(operation_id).await;
+        }
+        let error = fail_startup(&agent, operation_id, resuming, "LAN_POLICY_FAILED", error).await;
+        return Err((tunnel, error));
+    }
     let lifetime = CancellationToken::new();
     let cancellation = lifetime.child_token();
     let (pump_failure_tx, pump_failure) = watch::channel(None);
@@ -3097,10 +3412,12 @@ async fn bind_agent_session(
         tunnel: Some(tunnel),
         bootstrap: None,
         socket_protector: None,
-        connected_tun_probe_supported: false,
+        applications: application::Slot::negotiated(capabilities),
+        connected_tun_probe_supported: capabilities.connected_endpoint_probe_leases,
     })
 }
 
+#[cfg(not(test))]
 pub(crate) async fn catalogue_physical_network_permitted() -> bool {
     // Read only. A refresh never starts recovery, the Agent service, or
     // changes an Agent policy. A stopped Agent holds no session: a persistent
@@ -3337,6 +3654,8 @@ async fn stop_tasks(tasks: &mut Vec<JoinHandle<()>>) {
                 task.await
             }
         };
+        // Release builds abort on panic, so this event is reachable only in
+        // unwinding test builds; the Engine panic hook logs release panics.
         if let Err(error) = result
             && !error.is_cancelled()
         {
@@ -3351,6 +3670,7 @@ async fn stop_tasks(tasks: &mut Vec<JoinHandle<()>>) {
 
 #[derive(Debug, Clone, Copy)]
 struct AgentServiceStatus {
+    process_id: u32,
     state: u32,
     win32_exit_code: u32,
     service_exit_code: u32,
@@ -3416,6 +3736,7 @@ impl AgentServiceController for NoopAgentServiceController {
 
     async fn status(&self) -> Result<AgentServiceStatus, AgentServiceControlError> {
         Ok(AgentServiceStatus {
+            process_id: 0,
             state: SERVICE_STOPPED,
             win32_exit_code: 0,
             service_exit_code: 0,
@@ -3514,6 +3835,7 @@ fn query_service_status(
     // SAFETY: the successful API call initialized the structure.
     let status = unsafe { status.assume_init() };
     Ok(AgentServiceStatus {
+        process_id: status.dwProcessId,
         state: status.dwCurrentState,
         win32_exit_code: status.dwWin32ExitCode,
         service_exit_code: status.dwServiceSpecificExitCode,
@@ -3937,7 +4259,7 @@ impl WindowsAgentClient {
         remote: SocketAddr,
         protocol: DirectProtocol,
         expected_generation: u64,
-        purpose: agent_v1::DirectEgressPurpose,
+        (purpose, local): (agent_v1::DirectEgressPurpose, Option<SocketAddr>),
     ) -> Result<(NamedPipeClient, AgentDirectEgressLease), WindowsVpnError> {
         loop {
             let mut pipe = self.open_pipe().await?;
@@ -3951,6 +4273,7 @@ impl WindowsAgentClient {
                         protocol: u32::from(protocol.iana_number()),
                         expected_generation,
                         purpose: purpose as i32,
+                        tunnel_local_endpoint: local.map(|a| a.to_string()).unwrap_or_default(),
                     }),
                 ),
             )
@@ -3974,22 +4297,36 @@ impl WindowsAgentClient {
                 }
                 result => result?,
             };
-            return match response {
-                agent_response::Payload::DirectEgressLease(lease)
-                    if lease.remote_endpoint == remote.to_string()
-                        && lease.protocol == u32::from(protocol.iana_number())
-                        && lease.interface_luid != 0
-                        && lease.interface_index != 0
-                        && lease.network_generation == expected_generation
-                        && lease.network_generation != 0 =>
-                {
-                    Ok((pipe, lease))
-                }
-                agent_response::Payload::DirectEgressLease(_) => {
-                    Err(WindowsVpnError::InvalidDirectEgressLease)
-                }
-                payload => Err(WindowsVpnError::UnexpectedResponse(payload_name(&payload))),
-            };
+            let lease = Self::validate_egress(response, remote, protocol, expected_generation)?;
+            if lease.tunnel_local_endpoint != local.map(|a| a.to_string()).unwrap_or_default() {
+                return Err(WindowsVpnError::InvalidDirectEgressLease);
+            }
+            return Ok((pipe, lease));
+        }
+    }
+
+    fn validate_egress(
+        response: agent_response::Payload,
+        remote: SocketAddr,
+        protocol: DirectProtocol,
+        expected_generation: u64,
+    ) -> Result<AgentDirectEgressLease, WindowsVpnError> {
+        match response {
+            agent_response::Payload::DirectEgressLease(lease)
+                if lease.remote_endpoint == remote.to_string()
+                    && lease.protocol == u32::from(protocol.iana_number())
+                    && lease.interface_luid != 0
+                    && lease.interface_index != 0
+                    && lease.network_generation == expected_generation
+                    && lease.network_generation != 0
+                    && lease.linux_lease_id == 0 =>
+            {
+                Ok(lease)
+            }
+            agent_response::Payload::DirectEgressLease(_) => {
+                Err(WindowsVpnError::InvalidDirectEgressLease)
+            }
+            payload => Err(WindowsVpnError::UnexpectedResponse(payload_name(&payload))),
         }
     }
 
@@ -3999,11 +4336,13 @@ impl WindowsAgentClient {
         hostname: &str,
         candidates: &[SocketAddr],
         expected_generation: u64,
+        region_helper: bool,
     ) -> Result<(), WindowsVpnError> {
         let response = self
             .call(agent_request::Payload::SetPresetEndpointCandidates(
                 agent_v1::SetPresetEndpointCandidatesRequest {
                     operation_id: operation_id.to_string(),
+                    region_helper,
                     hostname: hostname.to_owned(),
                     ipv6_candidates: candidates.iter().map(ToString::to_string).collect(),
                     expected_generation,
@@ -4399,6 +4738,7 @@ impl WindowsAgentClient {
             agent_response::Payload::State(state)
                 if state.phase == agent_v1::AgentPhase::Clean as i32 =>
             {
+                require_recovered_state(&state)?;
                 Ok(state)
             }
             agent_response::Payload::State(state) => {
@@ -4466,7 +4806,7 @@ impl WindowsAgentClient {
         tunnel_lease: bool,
     ) -> Result<(), WindowsVpnError> {
         let state = self.get_state().await?;
-        if system_proxy_clean(&state) {
+        if platform_state_clean(&state) {
             // The original RPC, lease EOF or whole-tunnel rollback may have
             // completed before this explicit retry acquired a fresh pipe.
             return Ok(());
@@ -4526,7 +4866,7 @@ impl WindowsAgentClient {
     ) -> Result<(), WindowsVpnError> {
         let error = match result {
             Ok(state)
-                if system_proxy_clean(&state)
+                if platform_state_clean(&state)
                     || system_proxy_restore_succeeded(tunnel_lease, operation_id, &state) =>
             {
                 return Ok(());
@@ -4540,7 +4880,7 @@ impl WindowsAgentClient {
         if self
             .get_state()
             .await
-            .is_ok_and(|state| system_proxy_clean(&state))
+            .is_ok_and(|state| platform_state_clean(&state))
         {
             Ok(())
         } else {
@@ -4634,6 +4974,13 @@ impl WindowsAgentClient {
             return Err(WindowsVpnError::ResponseIdMismatch);
         }
         if let Some(error) = response.error {
+            if error.code == "AGENT_WFP_RECOVERY_BLOCKED" {
+                return Err(WindowsVpnError::AutomaticRecoveryBlocked {
+                    message:
+                        "Windows filtering state could not be confirmed. Protection was retained."
+                            .to_owned(),
+                });
+            }
             return Err(WindowsVpnError::Remote {
                 code: error.code,
                 message: error.message,
@@ -4817,22 +5164,13 @@ fn payload_name(payload: &agent_response::Payload) -> &'static str {
         agent_response::Payload::LinuxTunSession(_) => "linux_tun_session",
         agent_response::Payload::Macos(_) => "macos",
         agent_response::Payload::EndpointProbeLease(_) => "endpoint_probe_lease",
+        agent_response::Payload::ApplicationIngress(_) => "application_ingress",
     }
 }
 
 fn require_recovered_state(state: &AgentState) -> Result<(), WindowsVpnError> {
     device_owner::require_idle_device(state)?;
-    if state.phase == agent_v1::AgentPhase::Clean as i32
-        && !state.packet_session_active
-        && !state.kill_switch_active
-        && !state.system_proxy_active
-        && state.operation_id.is_empty()
-        && state.profile_id.is_empty()
-    {
-        Ok(())
-    } else {
-        Err(WindowsVpnError::RecoveryFailed)
-    }
+    device_owner::require_connection_clean(state)
 }
 
 fn recovery_rpc_error(error: WindowsVpnError) -> WindowsVpnError {
@@ -5027,22 +5365,20 @@ fn system_proxy_restore_succeeded(
                 .as_ref()
                 .is_none_or(|replacement| !replacement.guard_active)
     } else {
-        system_proxy_clean(state)
+        platform_state_clean(state)
     }
 }
 
-fn system_proxy_clean(state: &AgentState) -> bool {
+fn platform_state_clean(state: &AgentState) -> bool {
     require_recovered_state(state).is_ok()
-        && state.plan.is_none()
-        && replacement::pending_replacement(state).is_ok_and(|pending| pending.is_none())
-        && state
-            .replacement
-            .as_ref()
-            .is_none_or(|replacement| !replacement.guard_active)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WindowsVpnError {
+    #[error("Windows LAN rejection rules could not be installed for this session")]
+    LanPolicy,
+    #[error("Windows application routing could not be confirmed for this session")]
+    ApplicationIngress,
     #[error(
         "this Windows Agent cannot reuse TUN devices; update the application and Agent together"
     )]
@@ -5192,6 +5528,7 @@ impl WindowsVpnError {
                 "AGENT_DIRECT_EGRESS_UNAVAILABLE" => "AGENT_DIRECT_EGRESS_UNAVAILABLE",
                 "AGENT_DIRECT_EGRESS_NOT_READY" => "AGENT_DIRECT_EGRESS_NOT_READY",
                 "AGENT_DIRECT_EGRESS_LIMIT" => "AGENT_DIRECT_EGRESS_LIMIT",
+                "AGENT_DIRECT_FAMILY_UNAVAILABLE" => "AGENT_DIRECT_FAMILY_UNAVAILABLE",
                 "AGENT_INVALID_DIRECT_EGRESS" => "AGENT_INVALID_DIRECT_EGRESS",
                 "AGENT_PHYSICAL_NETWORK_UNAVAILABLE" => "AGENT_PHYSICAL_NETWORK_UNAVAILABLE",
                 "AGENT_PHYSICAL_NETWORK_OFFLINE" => "AGENT_PHYSICAL_NETWORK_OFFLINE",
@@ -5210,6 +5547,43 @@ impl WindowsVpnError {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn exhausted_io_budget_cannot_hide_an_already_closed_lease() {
+        tokio::spawn(async {
+            let (mut reader, server) = tokio::io::duplex(1);
+            drop(server);
+            while tokio::task::coop::has_budget_remaining() {
+                tokio::task::consume_budget().await;
+            }
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(poll_direct_lease_loss(&mut reader, &mut cx).is_ready());
+            assert!(!tokio::task::coop::has_budget_remaining());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_lease_monitor_wakes_on_eof_or_unsolicited_data() {
+        for eof in [true, false] {
+            let (mut reader, mut server) = tokio::io::duplex(4);
+            let mut loss = std::future::poll_fn(|cx| poll_direct_lease_loss(&mut reader, cx));
+            tokio::select! {
+                biased;
+                () = &mut loss => panic!("a silent lease was rejected"),
+                () = std::future::ready(()) => {}
+            }
+            if eof {
+                drop(server);
+            } else {
+                server.write_all(&[1]).await.unwrap();
+            }
+            timeout(Duration::from_secs(2), loss)
+                .await
+                .expect("lease loss");
+        }
+    }
+
     #[test]
     fn custom_exit_with_no_upstream_dns_still_advertises_the_internal_resolver() {
         let profile = Profile {
@@ -5599,6 +5973,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_rollback_mismatch_requires_a_fresh_clean_snapshot() {
+        use agent_v1::AgentPhase;
+        let mut guarded = recovery_state_response(AgentPhase::Clean);
+        let Some(agent_response::Payload::State(state)) = guarded.payload.as_mut() else {
+            unreachable!()
+        };
+        state.kill_switch_active = true;
+        for (snapshot, clean) in [
+            (recovery_state_response(AgentPhase::Clean), true),
+            (guarded, false),
+            (recovery_state_response(AgentPhase::Active), false),
+            (recovery_state_response(AgentPhase::RecoveryRequired), false),
+            (AgentResponse::default(), false),
+        ] {
+            let mismatch = AgentResponse {
+                error: Some(agent_v1::AgentError {
+                    code: "AGENT_OPERATION_FAILED".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (client, task) = scripted_recovery_client(vec![mismatch, snapshot]);
+            let error = fail_startup(
+                &client,
+                Uuid::new_v4(),
+                false,
+                "COMMIT_FAILED",
+                WindowsVpnError::RpcTimeout,
+            )
+            .await;
+            if clean {
+                assert!(matches!(error, WindowsVpnError::RpcTimeout));
+            } else {
+                assert!(matches!(error, WindowsVpnError::StartupAndRecovery { .. }));
+            }
+            assert!(matches!(
+                task.await.unwrap().as_slice(),
+                [
+                    agent_request::Payload::RollbackTunnel(_),
+                    agent_request::Payload::GetState(_)
+                ]
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn a_reattachment_failure_never_rolls_back_the_active_tunnel() {
         let (client, task) = scripted_recovery_client(vec![]);
         let error = fail_startup(
@@ -5726,7 +6146,7 @@ mod tests {
             ]);
             let started = tokio::time::Instant::now();
             let lease = client
-                .acquire_direct_egress(operation, remote, DirectProtocol::Tcp, 7, purpose)
+                .acquire_direct_egress(operation, remote, DirectProtocol::Tcp, 7, (purpose, None))
                 .await
                 .unwrap();
             assert!(started.elapsed() >= 2 * usque_core::recovery::NETWORK_SETTLE);
@@ -5751,7 +6171,13 @@ mod tests {
             let (client, task) = scripted_recovery_client(vec![refusal(code)]);
             assert!(
                 client
-                    .acquire_direct_egress(operation, remote, DirectProtocol::Tcp, 7, purpose)
+                    .acquire_direct_egress(
+                        operation,
+                        remote,
+                        DirectProtocol::Tcp,
+                        7,
+                        (purpose, None)
+                    )
                     .await
                     .is_err()
             );
@@ -6714,6 +7140,24 @@ mod tests {
         let _ = task.await;
     }
 
+    #[tokio::test]
+    async fn unconfirmed_filtering_state_is_not_a_reconnectable_network_error() {
+        let (client, task) = scripted_recovery_client(vec![AgentResponse {
+            error: Some(agent_v1::AgentError {
+                code: "AGENT_WFP_RECOVERY_BLOCKED".to_owned(),
+                message: "private details must not escape".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        let error = crate::map_windows_vpn_error(client.get_state().await.unwrap_err());
+        let reply = error.as_structured_error();
+        assert_eq!(reply.code, "WINDOWS_RECOVERY_BLOCKED");
+        assert!(!reply.retryable);
+        assert!(!reply.message.contains("private details"));
+        assert_eq!(task.await.unwrap().len(), 1);
+    }
+
     #[test]
     fn a_clean_label_cannot_hide_live_platform_resources() {
         let clean = AgentState {
@@ -6879,6 +7323,7 @@ mod tests {
                 "AGENT_DIRECT_EGRESS_NOT_READY",
                 "AGENT_DIRECT_EGRESS_UNAVAILABLE",
                 "AGENT_DIRECT_EGRESS_LIMIT",
+                "AGENT_DIRECT_FAMILY_UNAVAILABLE",
                 "AGENT_INVALID_DIRECT_EGRESS",
                 "AGENT_PHYSICAL_NETWORK_UNAVAILABLE",
                 "AGENT_WFP_PROVIDER_NOT_FOUND",
@@ -7146,6 +7591,63 @@ mod tests {
         state.packet_session_active = true;
         assert!(protector.complete_proxy_detach(&state, Ok(())).is_err());
         state.packet_session_active = false;
+        for dirty in [
+            AgentState {
+                kill_switch_active: true,
+                ..state.clone()
+            },
+            AgentState {
+                system_proxy_active: true,
+                ..state.clone()
+            },
+            AgentState {
+                operation_id: Uuid::new_v4().to_string(),
+                ..state.clone()
+            },
+            AgentState {
+                profile_id: Uuid::new_v4().to_string(),
+                ..state.clone()
+            },
+            AgentState {
+                plan: Some(Default::default()),
+                ..state.clone()
+            },
+            AgentState {
+                device: Some(agent_v1::ManagedDeviceStatus {
+                    phase: agent_v1::ManagedDevicePhase::InUse as i32,
+                    ..Default::default()
+                }),
+                ..state.clone()
+            },
+            AgentState {
+                replacement: Some(Box::new(agent_v1::TunnelReplacementStatus {
+                    phase: agent_v1::TunnelReplacementPhase::SourceCleanup as i32,
+                    source_operation_id: Uuid::new_v4().to_string(),
+                    operation_id: Uuid::new_v4().to_string(),
+                    target_plan: Some(Default::default()),
+                    ..Default::default()
+                })),
+                ..state.clone()
+            },
+            AgentState {
+                replacement: Some(Box::new(agent_v1::TunnelReplacementStatus {
+                    phase: agent_v1::TunnelReplacementPhase::Aborted as i32,
+                    guard_active: true,
+                    ..Default::default()
+                })),
+                ..state.clone()
+            },
+        ] {
+            assert!(protector.complete_proxy_detach(&dirty, Ok(())).is_err());
+            assert!(require_recovered_state(&dirty).is_err());
+            assert_eq!(protector.egress_generation(7), Ok(Some(3)));
+            assert!(!protector.monitor_cancel.is_cancelled());
+        }
+        state.device = Some(agent_v1::ManagedDeviceStatus {
+            phase: agent_v1::ManagedDevicePhase::Idle as i32,
+            lease_attached: true,
+            ..Default::default()
+        });
         assert!(
             protector
                 .complete_proxy_detach(&state, Err(WindowsVpnError::MissingSystemProxyListener))
@@ -7459,6 +7961,7 @@ mod tests {
 
         async fn status(&self) -> Result<AgentServiceStatus, AgentServiceControlError> {
             Ok(AgentServiceStatus {
+                process_id: std::process::id(),
                 state: SERVICE_RUNNING,
                 win32_exit_code: 0,
                 service_exit_code: 0,
@@ -7767,6 +8270,21 @@ mod tests {
         );
         assert!(!local.split_dns);
         assert_eq!(local.dns_servers, ["1.1.1.1", "2606:4700:4700::1111"]);
+    }
+
+    #[test]
+    fn ipv4_only_warp_exit_keeps_dual_stack_capture_and_internal_dns() {
+        let profile = Profile {
+            ip_policy: IpPolicy::Ipv6Only,
+            warp_ipv4_only: true,
+            ..Default::default()
+        };
+        let plan = tunnel_plan(&profile, &identity(), &[], false);
+        assert!(plan.split_dns);
+        assert_eq!(plan.dns_servers, ["198.18.0.1", "fd00::1"]);
+        assert!(!plan.assigned_ipv6.is_empty());
+        assert!(!plan.assigned_ipv4.is_empty());
+        assert!(plan.endpoint.parse::<SocketAddr>().unwrap().is_ipv6());
     }
 
     #[test]

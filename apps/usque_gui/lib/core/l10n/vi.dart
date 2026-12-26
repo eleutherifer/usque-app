@@ -2,6 +2,21 @@
 const Map<String, String> kViCatalog = <String, String>{
   'dns_doh_url': 'URL DoH',
   'dns_invalid_doh_url': 'Nhập URL HTTPS DNS hợp lệ',
+  'zt_mesh_inbound': 'Cho phép kết nối WARP-to-WARP đến',
+  'zt_mesh_hint': 'Chỉ dùng dải IP Mesh mặc định. Kết nối lại khi áp dụng.',
+  'zt_mesh_warning':
+      'Thiết bị khác trong tổ chức có thể truy cập dịch vụ trên thiết bị này qua Cloudflare bằng TCP, UDP và ping. Hãy kiểm tra tường lửa và chính sách của tổ chức trước.',
+  'zt_private_title': 'Mạng riêng Zero Trust',
+  'zt_private_help':
+      'Với tài khoản này, mỗi dòng nhập một CIDR riêng hoặc hậu tố tên miền và IP DNS riêng. Xóa hết để tắt. Không thử lại qua DNS công cộng.',
+  'zt_private_requires':
+      'Cần bật VPN, CONNECT-IP và Kill Switch. DNS và DNS của proxy đều phải đi qua đường hầm. Hãy tắt proxy chuỗi.',
+  'zt_mesh_status':
+      'IP thiết bị · Chưa xác minh khả năng kết nối qua Cloudflare Mesh',
+  'warp_exit_ip': 'Phiên bản IP lối ra WARP',
+  'dual_stack': 'Ngăn xếp kép (IPv4 và IPv6)',
+  'warp_exit_ip_hint':
+      'Chỉ áp dụng cho lối ra WARP. Tùy chọn điểm cuối, kết nối trực tiếp và lối ra của proxy chuỗi không thay đổi.',
   'warp_dns_type': 'DNS WARP',
   'warp_dns_bootstrap_optional': 'Không bắt buộc',
   'warp_dns_plain': 'DNS thường',
@@ -10,6 +25,8 @@ const Map<String, String> kViCatalog = <String, String>{
   'warp_dns_invalid_name': 'Nhập tên máy chủ',
   'warp_dns_invalid_path': 'Nhập đường dẫn hợp lệ',
   'warp_dns_invalid_bootstrap': 'Nhập 1–8 địa chỉ IP',
+  'warp_dns_ipv4_required':
+      'Chế độ chỉ IPv4 của WARP cần ít nhất một địa chỉ DNS IPv4.',
 
   'disable_quic': "Tắt QUIC",
   'disable_quic_managed': 'Được kết nối hiện tại quản lý tự động',
@@ -18,6 +35,8 @@ const Map<String, String> kViCatalog = <String, String>{
   'disable_quic_unsupported':
       'Hiện không thể chặn QUIC. Hãy khởi động lại Usque; nếu vẫn không được, hãy kiểm tra bản cập nhật trong Cài đặt.',
   'technical_details': 'Chi tiết kỹ thuật',
+  'diag_skip_unobserved':
+      'Phiên này không cung cấp đủ dữ liệu để thực hiện bước kiểm tra này.',
   'diag_skip_disconnected': 'Kết nối để chạy kiểm tra này.',
   'diag_skip_disabled': 'Tính năng này đã tắt.',
   'diag_skip_unsupported': 'Không thể chạy kiểm tra này trên thiết bị này.',
@@ -39,6 +58,8 @@ const Map<String, String> kViCatalog = <String, String>{
   'tray_connect_profile': 'Kết nối tài khoản hiện tại',
   'tray_disconnect_profile': 'Ngắt kết nối tài khoản hiện tại',
   'tray_disconnect_exit': 'Ngắt kết nối và thoát',
+  'notice_session_ended':
+      'Usque mất liên lạc với tiến trình nền và kết nối đã bị ngắt. Chọn Kết nối để thử lại.',
   'notice_connection_interrupted':
       'Kết nối bị gián đoạn. Usque đang cố khôi phục kết nối.',
   'notice_connection_failed':
@@ -356,7 +377,7 @@ const Map<String, String> kViCatalog = <String, String>{
       'Kiểm tra sự cố kết nối, xuất nhật ký và quản lý dữ liệu cục bộ.',
   'engine_status': 'Thông tin kết nối',
   'version': 'Phiên bản',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Nhật ký cục bộ',
   'export_diagnostics': 'Xuất gói chẩn đoán',
   'diagnostics_saved': 'Đã lưu gói chẩn đoán vào',
@@ -462,6 +483,8 @@ const Map<String, String> kViCatalog = <String, String>{
   'diag_summary_passed': 'Đạt {count}',
   'diag_summary_warnings': 'Cảnh báo {count}',
   'diag_summary_failed': 'Thất bại {count}',
+  'diag_physical_inferred':
+      'Usque suy ra đường dẫn mạng từ kết nối hiện tại mà không kiểm tra trực tiếp giao diện mạng vật lý. Nếu kết nối hoạt động, bạn không cần làm gì.',
   'diag_summary_skipped': 'Đã bỏ qua {count}',
   'diag_check_results': 'Kết quả kiểm tra',
   'diag_check_results_empty': 'Bắt đầu chẩn đoán để kiểm tra kết nối.',
@@ -676,4 +699,61 @@ const Map<String, String> kViCatalog = <String, String>{
       "Quy tắc chặn quảng cáo không khả dụng. Kết nối và quy tắc tùy chỉnh vẫn hoạt động.",
   "routing_pending": "Quy tắc đã tải áp dụng sau khi kết nối lại.",
   'routing_current': "Kết nối hiện tại",
+  'tunnelIntro':
+      "Chia sẻ dịch vụ cục bộ hoặc mạng riêng qua Cloudflare. Khi thoát Usque, việc chia sẻ sẽ dừng.",
+  'tunnelInstall': "Tải trình kết nối đã ký",
+  'tunnelImport': "Nhập trình kết nối đã ký",
+  'tunnelPath': "Đường dẫn gói cục bộ",
+  'tunnelMissing': "Chưa tải trình kết nối",
+  'tunnelHost': "Máy chủ mới",
+  'tunnelPrivate': "Mạng riêng",
+  'tunnelPublic': "Trang web công khai",
+  'tunnelAccess': "Trang web có Cloudflare Access",
+  'tunnelManaged': "Tạo tài nguyên Cloudflare riêng",
+  'tunnelExisting': "Dùng đường hầm có sẵn",
+  'tunnelRules': "Mỗi dòng một quy tắc · CIDR TCP/UDP cổng hoặc dải cổng",
+  'tunnelOrigin': "IP và cổng cục bộ",
+  'tunnelTeam': "Tên nhóm",
+  'tunnelEmails': "Email được phép, cách nhau bằng dấu phẩy",
+  'tunnelEgress': "Kết nối đến Cloudflare",
+  'tunnelPhysical': "Mạng vật lý · cổng 7844",
+  'tunnelWarp': "Chỉ qua WARP",
+  'tunnelReview': "Xem lại cài đặt chia sẻ",
+  'tunnelConfirm':
+      "Chỉ có thể kết nối tới các đích cục bộ đã duyệt. Người có quyền truy cập có thể sử dụng các dịch vụ này.",
+  'tunnelWarnPublic':
+      "Bất kỳ ai trên Internet đều có thể truy cập trang web này mà không cần đăng nhập.",
+  'tunnelWarnPrivate':
+      "Các thiết bị khác trong tổ chức có thể truy cập các cổng này. Hãy kiểm tra chính sách Gateway.",
+  'tunnelWarnAccess':
+      "Chỉ cho phép các email trong danh sách có thông tin xác thực Cloudflare Access hợp lệ.",
+  'tunnelCreate': "Tạo tài nguyên đám mây",
+  'tunnelRemove': "Xóa tài nguyên đám mây",
+  'tunnelStopAll': "Dừng mọi chia sẻ",
+  'tunnelVerifiedAbsent':
+      'Tôi đã xác nhận trên Cloudflare rằng tài nguyên trên không tồn tại. Xóa bản ghi nếu lần kiểm tra tiếp theo cũng không tìm thấy.',
+  'tunnelRemoveWarn':
+      "Xóa các tài nguyên Cloudflare được tạo cho máy chủ này? Nếu chỉ dừng chia sẻ, các tài nguyên vẫn được giữ lại.",
+  'tunnelFailed': "Không thể chia sẻ. Hãy kiểm tra cài đặt và mạng.",
+  'tunnelInvalid': 'Hãy kiểm tra các trường bắt buộc và định dạng.',
+  'tunnelSecret':
+      "Được lưu trong kho thông tin xác thực của hệ thống. Để trống để dùng lại.",
+  'tunnelTemporary': "Chỉ dùng một lần và không lưu.",
+  'tunnelOnline': "Trình kết nối đang trực tuyến",
+  'tunnelUnverified': "Chưa xác minh truy cập từ bên ngoài",
+  'tunnelLocal': "Đã kết nối tới dịch vụ cục bộ",
+  'tunnelRunning': "Đang chia sẻ",
+  'tunnelStopped': "Đã dừng",
+  'tunnelStart': "Bắt đầu chia sẻ",
+  'tunnelStop': "Dừng chia sẻ",
+  'tunnelPending': "Đang chờ Cloudflare",
+  'tunnelRecovery': "Cần kiểm tra tài nguyên đám mây",
+  'tunnelExit': "Để tiếp tục chia sẻ, hãy giữ Usque chạy trong khay hệ thống.",
+  'tunnelAcknowledge': "Tôi hiểu ai có thể truy cập dịch vụ này.",
+  'tunnelOffline': "Lưu mà không khởi chạy",
+  'tunnelDelete': "Xóa máy chủ",
+  'tunnelDeleteWarn': "Xóa máy chủ và mã thông báo đã lưu khỏi thiết bị này?",
+  'tunnelAddress': 'Tên máy chủ công khai',
+  'tunnelName': 'Tên',
+  'tunnelUnknown': "Không có trong phiên bản Usque này",
 };

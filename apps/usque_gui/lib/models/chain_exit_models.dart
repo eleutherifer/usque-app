@@ -246,6 +246,22 @@ class ChainProfileResult {
       );
 }
 
+/// Where the node of a managed service is, by country code and city.
+typedef ChainNodeLocation = ({String country, String city});
+
+/// Null unless [value] names a country the way Usque does. Proton uses the
+/// reserved code UK for the United Kingdom.
+ChainNodeLocation? chainNodeLocation(Object? value) {
+  if (value is! Map) return null;
+  final code = value['country'], city = value['city'];
+  if (code is! String || !RegExp(r'^[A-Za-z]{2}$').hasMatch(code)) return null;
+  final country = code.toUpperCase();
+  return (
+    country: country == 'UK' ? 'GB' : country,
+    city: city is String ? city.trim() : '',
+  );
+}
+
 @immutable
 class ChainExitStatus {
   const ChainExitStatus({
@@ -256,7 +272,9 @@ class ChainExitStatus {
     this.stage = 'disabled',
     this.generation = 0,
     this.currentProfile,
+    this.currentNode,
     this.failure,
+    this.failureSource,
     this.dnsUnavailable = false,
     this.attemptingEndpoint,
     this.activeEndpoint,
@@ -269,7 +287,13 @@ class ChainExitStatus {
   final String stage;
   final int generation;
   final ChainProfileSummary? currentProfile;
+
+  /// The Proton server in use, which Automatic only knows once it connects.
+  final ChainNodeLocation? currentNode;
   final String? failure;
+
+  /// The failed step of this attempt, independent of WARP's live state.
+  final String? failureSource;
   final bool dnsUnavailable;
   final ChainEndpoint? attemptingEndpoint;
   final String? activeEndpoint;
@@ -285,7 +309,14 @@ class ChainExitStatus {
     currentProfile: map['current_profile'] is Map
         ? ChainProfileSummary.fromMap(map['current_profile'] as Map)
         : null,
+    currentNode: chainNodeLocation(map['current_node']),
     failure: _gateFailure(map['failure']),
+    failureSource: switch (map['failure_source']) {
+      'warp' => 'warp',
+      'proxy_node' => 'proxy_node',
+      'local' => 'local',
+      _ => null,
+    },
     dnsUnavailable: map['dns_unavailable'] == true,
     attemptingEndpoint: map['attempting_endpoint'] is Map
         ? ChainEndpoint.fromMap(map['attempting_endpoint'] as Map)
@@ -308,7 +339,9 @@ class ChainExitStatus {
       stage == other.stage &&
       generation == other.generation &&
       currentProfile == other.currentProfile &&
+      currentNode == other.currentNode &&
       failure == other.failure &&
+      failureSource == other.failureSource &&
       dnsUnavailable == other.dnsUnavailable &&
       attemptingEndpoint == other.attemptingEndpoint &&
       activeEndpoint == other.activeEndpoint &&
@@ -324,7 +357,9 @@ class ChainExitStatus {
     stage,
     generation,
     currentProfile,
+    currentNode,
     failure,
+    failureSource,
     dnsUnavailable,
     attemptingEndpoint,
     activeEndpoint,

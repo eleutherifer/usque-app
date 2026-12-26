@@ -4,7 +4,7 @@ import 'app_strings.dart';
 import 'chain_strings.dart';
 import 'connection_presentation.dart';
 
-/// Home headline, ring, and mobile chain row for an enabled chain.
+/// Home headline and ring, and the Proxy page status, for an enabled chain.
 ///
 /// Desktop publishes `connectingH3` before the handshake and Android stays on
 /// `preparing` until that handshake returns. The chain stage is the status
@@ -14,7 +14,8 @@ class ChainHomeStatus {
   const ChainHomeStatus({
     required this.drivesHome,
     required this.showChainRow,
-    required this.labelKey,
+    required this.overallKey,
+    this.stepKey,
     required this.chainCatalog,
     required this.mode,
     required this.tone,
@@ -25,10 +26,15 @@ class ChainHomeStatus {
   /// whose chain payload is gone.
   final bool drivesHome;
 
-  /// The mobile chain row is omitted when the chain is off and idle, and when
-  /// a live session has no chain payload (so it cannot say "disconnected").
+  /// The chain has a status to show. It has none when it is off and idle, or
+  /// when a live session has no chain payload (so it cannot say
+  /// "disconnected").
   final bool showChainRow;
-  final String labelKey;
+
+  /// The Proxy page keeps the overall state. Home names the observed step.
+  final String overallKey;
+  final String? stepKey;
+  String get labelKey => stepKey ?? overallKey;
 
   /// Chain-catalog keys collide with the main catalog, so they are not read
   /// through `AppStrings.get`.
@@ -42,7 +48,7 @@ class ChainHomeStatus {
   static const off = ChainHomeStatus(
     drivesHome: false,
     showChainRow: false,
-    labelKey: 'disconnected',
+    overallKey: 'disconnected',
     chainCatalog: false,
     mode: RingMode.idle,
     tone: StatusTone.neutral,
@@ -56,46 +62,6 @@ class ChainHomeStatus {
     required String gateStage,
   }) => chainStage != 'disabled' ? chainStage : gateStage;
 
-  /// Sparse status refreshes can omit the separate WARP observation. Later
-  /// chain setup stages require WARP to be up; failure alone says nothing
-  /// about which hop failed. Unknown observations remain unknown.
-  static String? warpLabelKey({
-    required ConnectionPhase phase,
-    required String chainStage,
-    required String gateStage,
-    String? reportedStage,
-  }) {
-    if (phase == ConnectionPhase.disconnected) return 'disconnected';
-    if (phase == ConnectionPhase.disconnecting) return 'disconnecting';
-    final observed = switch (reportedStage) {
-      'connected' ||
-      'connecting' ||
-      'reconnecting' ||
-      'disconnected' ||
-      'error' => reportedStage,
-      _ => null,
-    };
-    if (observed != null) return observed;
-    final resolved = stage(chainStage: chainStage, gateStage: gateStage);
-    if (phase == ConnectionPhase.error || resolved == 'error') return null;
-    if (const {
-      'connecting_server',
-      'negotiating',
-      'configuring_network',
-      'connected',
-    }.contains(resolved)) {
-      return 'connected';
-    }
-    return switch (phase) {
-      ConnectionPhase.connected || ConnectionPhase.degraded => 'connected',
-      ConnectionPhase.preparing ||
-      ConnectionPhase.connectingH3 ||
-      ConnectionPhase.connectingH2 => 'connecting',
-      ConnectionPhase.reconnecting => 'reconnecting',
-      _ => null,
-    };
-  }
-
   static ChainHomeStatus of({
     required ConnectionPhase phase,
     required bool chainEnabled,
@@ -103,6 +69,8 @@ class ChainHomeStatus {
     required String gateStage,
     required bool hasCurrentProfile,
     required bool hasGateServer,
+    String? warpStage,
+    String? failureSource,
   }) {
     final resolved = stage(chainStage: chainStage, gateStage: gateStage);
     final hasSession =
@@ -114,7 +82,7 @@ class ChainHomeStatus {
         resolved == 'disabled' &&
         (phase == ConnectionPhase.connected ||
             phase == ConnectionPhase.degraded ||
-            phase == ConnectionPhase.error);
+            (phase == ConnectionPhase.error && failureSource == null));
     if ((!chainEnabled && resolved == 'disabled') || payloadMissing) {
       return off;
     }
@@ -123,13 +91,16 @@ class ChainHomeStatus {
       chainEnabled: chainEnabled,
       stage: resolved,
       hasSession: hasSession,
+      warpStage: warpStage,
+      failureSource: failureSource,
     );
     return ChainHomeStatus(
       drivesHome:
           chainEnabled &&
           !(phase == ConnectionPhase.disconnected && resolved == 'disabled'),
       showChainRow: true,
-      labelKey: status.labelKey,
+      overallKey: status.labelKey,
+      stepKey: status.stepKey,
       chainCatalog: status.chainCatalog,
       mode: status.mode,
       tone: status.tone,
@@ -152,8 +123,10 @@ class _ChainVisual {
     this.mode,
     this.tone, {
     this.chainCatalog = false,
+    this.stepKey,
   });
   final String labelKey;
+  final String? stepKey;
   final RingMode mode;
   final StatusTone tone;
   final bool chainCatalog;
@@ -164,6 +137,8 @@ _ChainVisual _status({
   required bool chainEnabled,
   required String stage,
   required bool hasSession,
+  required String? warpStage,
+  required String? failureSource,
 }) {
   if (phase == ConnectionPhase.disconnecting && (hasSession || chainEnabled)) {
     return const _ChainVisual(
@@ -174,27 +149,29 @@ _ChainVisual _status({
     );
   }
   if (stage == 'error' || (phase == ConnectionPhase.error && chainEnabled)) {
-    return const _ChainVisual(
+    // Cleanup can disconnect WARP after either hop fails. Only the engine's
+    // attribution for this attempt can distinguish the two failures.
+    return _ChainVisual(
       'error',
       RingMode.fault,
       StatusTone.danger,
       chainCatalog: true,
+      stepKey: switch (failureSource) {
+        'warp' => 'warp_failed',
+        'proxy_node' => 'node_failed',
+        _ => null,
+      },
     );
   }
-  // Every exit uses the same chain sentences. Stage names stay internal.
-  const progressing = <String>{
-    'connecting_warp',
-    'connecting_server',
-    'negotiating',
-    'configuring_network',
-    'reconnecting',
-  };
-  if (progressing.contains(stage)) {
+  // The WARP observation can change before the node driver publishes its
+  // own recovery stage. Do not leave a green headline during that gap.
+  if (stage == 'connected' && warpStage == 'reconnecting') {
     return const _ChainVisual(
       'connecting',
       RingMode.scan,
       StatusTone.brand,
       chainCatalog: true,
+      stepKey: 'reconnecting_warp',
     );
   }
   if (stage == 'connected') {
@@ -214,17 +191,48 @@ _ChainVisual _status({
       chainCatalog: true,
     );
   }
-  if (chainEnabled &&
+  final preparing =
+      chainEnabled &&
       stage == 'disabled' &&
       (phase == ConnectionPhase.preparing ||
           phase == ConnectionPhase.connectingH3 ||
           phase == ConnectionPhase.connectingH2 ||
-          phase == ConnectionPhase.reconnecting)) {
-    return const _ChainVisual(
+          phase == ConnectionPhase.reconnecting);
+  if (preparing ||
+      const {
+        'connecting_warp',
+        'connecting_server',
+        'negotiating',
+        'configuring_network',
+        'reconnecting',
+      }.contains(stage)) {
+    final retry =
+        stage == 'reconnecting' || phase == ConnectionPhase.reconnecting;
+    final step = switch (warpStage) {
+      'connecting' when !retry => 'connecting_warp',
+      'connecting' || 'reconnecting' => 'reconnecting_warp',
+      'connected' when stage == 'reconnecting' => 'reconnecting_node',
+      _ when stage == 'configuring_network' => 'configuring_network',
+      _ when stage == 'connecting_warp' =>
+        retry ? 'reconnecting_warp' : 'connecting_warp',
+      null || 'connected'
+          when stage == 'connecting_server' || stage == 'negotiating' =>
+        retry ? 'reconnecting_node' : 'connecting_node',
+      _ => null,
+    };
+    if (retry && step == null) {
+      return const _ChainVisual(
+        'reconnecting',
+        RingMode.scan,
+        StatusTone.brand,
+      );
+    }
+    return _ChainVisual(
       'connecting',
       RingMode.scan,
       StatusTone.brand,
       chainCatalog: true,
+      stepKey: step,
     );
   }
   if (chainEnabled && stage == 'disabled') {

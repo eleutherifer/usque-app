@@ -1,6 +1,8 @@
 //! OpenVPN's transport is supplied exclusively by a WARP internal network.
 //! Decrypted packets use the same bounded mux as CONNECT-IP frontends.
-use crate::chain_session::{EventStream, Input, Session};
+use crate::chain_session::{
+    EventStream, Input, MAX_TRANSPORT_BATCH, Session, TRANSPORT_BUFFER_BYTES,
+};
 use crate::h2::TransportError;
 use crate::internal_network::InternalNetwork;
 use crate::netstack::{ExternalPacketChannels, ManagedTunnelRuntime, RuntimeHealth, RuntimePath};
@@ -9,6 +11,7 @@ use crate::packet_batch::PacketBatch;
 use crate::proton_vpn::local_agent::{
     AgentControl, AgentGate, AgentIngress, AgentState, ControlTuple,
 };
+use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +22,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use usque_core::vpngate::{
-    FinalNetworkParameters, GateFailure, GateStage, GateStatus, PreparedProfile,
+    FinalNetworkParameters, GateFailure, GateFailureSource, GateStage, GateStatus, PreparedProfile,
 };
 use usque_openvpn::{Event, NetworkConfig};
 
@@ -28,13 +31,55 @@ mod authentication_tests;
 #[cfg(all(test, feature = "wireguard"))]
 mod wireguard_startup_tests;
 
+#[cfg(test)]
+fn connected_warp() -> RuntimeHealth {
+    RuntimeHealth::Connected {
+        path: RuntimePath {
+            transport: usque_core::Transport::Http3,
+            endpoint_family: usque_core::AddressFamily::Ipv4,
+            ipv4_available: true,
+            ipv6_available: true,
+        },
+        reconnect_count: 0,
+    }
+}
+
 static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const AUTHENTICATION_RETRIES: u8 = 1;
 const WARP_WIREGUARD_TIMEOUTS: [u64; 6] = [3, 4, 5, 5, 5, 5];
+/// How long a node may stay completely silent. Every protocol repeats its
+/// first packet in this period, while a node that has answered keeps the
+/// whole budget of its attempt.
+const FIRST_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn warp_stage(health: &RuntimeHealth) -> &'static str {
+    match health {
+        RuntimeHealth::Connected { .. } => "connected",
+        RuntimeHealth::Connecting { .. } => "connecting",
+        RuntimeHealth::Reconnecting { .. } => "reconnecting",
+        RuntimeHealth::Failed { .. } => "error",
+    }
+}
+
+/// Preparing an exit can run before the continuous WARP connection is ready.
+/// Only report work on that exit once the underlay has confirmed readiness.
+pub(crate) fn node_progress(status: &mut GateStatus, health: &RuntimeHealth, stage: GateStage) {
+    status.warp_stage = Some(warp_stage(health).into());
+    status.stage = match health {
+        RuntimeHealth::Connected { .. } => stage,
+        RuntimeHealth::Connecting { .. } => GateStage::ConnectingWarp,
+        _ => GateStage::Reconnecting,
+    };
+    status.failure = None;
+    status.failure_source = None;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StartupAttempt {
     Once,
+    /// One of several nodes. Its failure belongs to the caller's round and is
+    /// never published as an error of the chain.
+    Node,
     Authentication(u8),
     WarpWireguard(usize),
 }
@@ -58,6 +103,7 @@ impl StartupAttempt {
     fn timeout(self) -> Duration {
         Duration::from_secs(match self {
             Self::WarpWireguard(attempt) => WARP_WIREGUARD_TIMEOUTS[attempt],
+            Self::Node => return usque_core::vpngate::country::NODE_TIMEOUT,
             _ => 35,
         })
     }
@@ -123,6 +169,25 @@ where
             result => return result,
         }
     }
+}
+
+/// Waits for a started node. One that never answers is given up early, so the
+/// remaining budget goes to another attempt instead of to silence.
+async fn until_ready(
+    mut ready: oneshot::Receiver<Startup>,
+    mut reply: watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<Result<Startup, oneshot::error::RecvError>, tokio::time::error::Elapsed> {
+    let first_reply = deadline.min(Instant::now() + FIRST_REPLY_TIMEOUT);
+    tokio::select! {
+        biased;
+        result = &mut ready => return Ok(result),
+        answered = tokio::time::timeout_at(first_reply, async {
+            // A closed channel means the worker ended, and `ready` says why.
+            let _ = reply.wait_for(|replied| *replied).await;
+        }) => answered?,
+    }
+    tokio::time::timeout_at(deadline, ready).await
 }
 
 // Cancellation covers the whole operation, including awaits inside a selected
@@ -201,13 +266,135 @@ pub(crate) struct GateDriver {
     proton_renewal: Option<JoinHandle<()>>,
 }
 
+/// Temporary helpers never publish a long-lived chain status. An empty
+/// region is manual, with automatic selection across the chosen account.
+pub(crate) enum GatePurpose<'a> {
+    Chain(Option<watch::Sender<GateStatus>>),
+    Region(&'a str),
+}
+
 impl GateDriver {
+    pub(crate) fn validate_provider(prepared: &PreparedProfile) -> Result<(), TransportError> {
+        let proton_source = prepared.summary.as_ref().is_some_and(|summary| {
+            summary.source == usque_core::chain_exit::ChainSource::ProtonVpn
+        });
+        if proton_source
+            && (!cfg!(feature = "wireguard")
+                || !matches!(
+                    prepared.custom.as_deref(),
+                    Some(usque_core::chain_exit::ValidatedProfile::WireGuard(_))
+                ))
+            || proton_source != prepared.proton.is_some()
+            || proton_source != prepared.proton_persistence.is_some()
+        {
+            return Err(TransportError::VpnGate(GateFailure::Configuration));
+        }
+        Ok(())
+    }
+
+    /// A managed Proton tunnel always needs the account lease and local
+    /// agent. Never send a managed profile through the plain WireGuard path.
+    pub(crate) async fn start(
+        profile: &mut PreparedProfile,
+        warp: InternalNetwork,
+        telemetry: crate::NetworkQualityTelemetry,
+        purpose: GatePurpose<'_>,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(Self, ManagedTunnelRuntime, FinalNetworkParameters), TransportError> {
+        let (status, helper_country) = match purpose {
+            GatePurpose::Chain(status) => (status, None),
+            GatePurpose::Region(country) => (None, Some(country)),
+        };
+        if let Err(error) = Self::validate_provider(profile) {
+            if let Some(status) = status {
+                publish_failure(
+                    &status,
+                    GateFailure::Configuration,
+                    None,
+                    &warp.health_snapshot(),
+                );
+            }
+            return Err(error);
+        }
+        #[cfg(not(feature = "wireguard"))]
+        let _ = helper_country;
+        #[cfg(feature = "wireguard")]
+        if profile.proton.is_some() {
+            use usque_core::proton_vpn::{ConnectionFailure, FailureKind};
+
+            let saved = profile.clone();
+            let mut retried = false;
+            loop {
+                if let Some(status) = &status {
+                    let health = warp.health_snapshot();
+                    status.send_modify(|s| node_progress(s, &health, GateStage::Negotiating));
+                }
+                let refresh_cancel = cancel.child_token();
+                let lease = {
+                    let refresh = crate::proton_vpn::renew::prepare(
+                        profile,
+                        warp.clone(),
+                        &refresh_cancel,
+                        helper_country,
+                    );
+                    tokio::pin!(refresh);
+                    let (_, lease) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            refresh_cancel.cancel();
+                            let _ = refresh.await;
+                            return Err(TransportError::TunnelClosed);
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            refresh_cancel.cancel();
+                            let _ = refresh.await;
+                            return Err(TransportError::VpnGate(GateFailure::Proton(
+                                ConnectionFailure::new(FailureKind::Transport)
+                            )));
+                        }
+                        result = &mut refresh => result.map_err(TransportError::VpnGate)?,
+                    };
+                    lease
+                };
+                let result = Self::start_proton(
+                    profile,
+                    warp.clone(),
+                    telemetry.clone(),
+                    status.clone(),
+                    cancel,
+                    deadline,
+                    lease,
+                )
+                .await;
+                // The region round owns its two full attempts. A long-lived
+                // chain may retry once after a managed tunnel key rotation.
+                if helper_country.is_some()
+                    || retried
+                    || !matches!(
+                        result,
+                        Err(TransportError::VpnGate(GateFailure::Proton(
+                            ConnectionFailure {
+                                kind: FailureKind::Reconnect,
+                                ..
+                            }
+                        )))
+                    )
+                {
+                    return result;
+                }
+                retried = true;
+                *profile = saved.clone();
+            }
+        }
+        Self::start_unmanaged(profile, warp, telemetry, status, cancel, deadline).await
+    }
     #[cfg(feature = "wireguard")]
     #[expect(
         clippy::too_many_arguments,
         reason = "managed startup owns the same absolute deadline and its account lease"
     )]
-    pub(crate) async fn start_proton(
+    async fn start_proton(
         profile: &PreparedProfile,
         warp: InternalNetwork,
         telemetry: crate::NetworkQualityTelemetry,
@@ -226,6 +413,7 @@ impl GateDriver {
             StartupAttempt::Once,
             None,
             deadline,
+            None,
             Some(lease),
         )
         .await;
@@ -248,7 +436,7 @@ impl GateDriver {
             error => error,
         })
     }
-    pub(crate) async fn start(
+    async fn start_unmanaged(
         profile: &PreparedProfile,
         warp: InternalNetwork,
         transport_telemetry: crate::NetworkQualityTelemetry,
@@ -281,7 +469,6 @@ impl GateDriver {
                         status.send_modify(|s| {
                             s.attempt_count += 1;
                             s.attempting_endpoint = Some(candidate.endpoint.clone());
-                            s.stage = GateStage::ConnectingServer;
                         });
                         let result = Self::start_attempt(
                             profile,
@@ -292,11 +479,14 @@ impl GateDriver {
                             StartupAttempt::Once,
                             Some((candidate, attempt_deadline)),
                             connection_deadline,
+                            None,
                             #[cfg(feature = "wireguard")]
                             None,
                         )
                         .await;
-                        if let Err(TransportError::VpnGate(reason)) = &result {
+                        if let Err(TransportError::VpnGate(reason)) = &result
+                            && *reason != GateFailure::Cleanup
+                        {
                             status.send_modify(|s| s.attempt_failures.push(*reason));
                         }
                         result
@@ -306,8 +496,8 @@ impl GateDriver {
             .await;
             if let Err(TransportError::VpnGate(failure)) = &result {
                 status.send_modify(|s| {
-                    s.stage = GateStage::Error;
-                    s.failure = Some(*failure);
+                    s.warp_stage = Some(warp_stage(&warp.health_snapshot()).into());
+                    s.mark_error(*failure, s.failure_source_for_attempt());
                     s.attempting_endpoint = None;
                 });
             }
@@ -328,6 +518,7 @@ impl GateDriver {
                     attempt,
                     None,
                     connection_deadline,
+                    None,
                     #[cfg(feature = "wireguard")]
                     None,
                 )
@@ -335,9 +526,40 @@ impl GateDriver {
         )
         .await;
         if let Err(TransportError::VpnGate(reason)) = &result {
-            publish_failure(&status, *reason, None);
+            publish_failure(&status, *reason, None, &warp.health_snapshot());
         }
         result
+    }
+
+    /// Dials one node of a country round exactly once. The round's deadline
+    /// also bounds the platform setup that follows a successful handshake.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an attempt owns the node, underlay, telemetry, status, cancellation and deadline"
+    )]
+    pub(crate) async fn start_node(
+        profile: &PreparedProfile,
+        node: CountryNode,
+        warp: InternalNetwork,
+        telemetry: crate::NetworkQualityTelemetry,
+        status: watch::Sender<GateStatus>,
+        cancel: &CancellationToken,
+        round_deadline: Instant,
+    ) -> Result<(Self, ManagedTunnelRuntime, FinalNetworkParameters), TransportError> {
+        Self::start_attempt(
+            profile,
+            warp,
+            telemetry,
+            status,
+            cancel,
+            StartupAttempt::Node,
+            None,
+            round_deadline,
+            Some(node),
+            #[cfg(feature = "wireguard")]
+            None,
+        )
+        .await
     }
 
     #[expect(
@@ -353,11 +575,32 @@ impl GateDriver {
         startup_attempt: StartupAttempt,
         candidate: Option<(usque_core::chain_exit::OpenVpnEndpoint, Instant)>,
         connection_deadline: Instant,
+        node: Option<CountryNode>,
         #[cfg(feature = "wireguard")] proton_lease: Option<crate::proton_vpn::renew::Lease>,
     ) -> Result<(Self, ManagedTunnelRuntime, FinalNetworkParameters), TransportError> {
         if startup_cancel.is_cancelled() {
             return Err(TransportError::TunnelClosed);
         }
+        #[cfg(feature = "wireguard")]
+        let current_node = proton_lease
+            .as_ref()
+            .map(|lease| Box::new(lease.location()));
+        #[cfg(not(feature = "wireguard"))]
+        let current_node = None;
+        status_tx.send_modify(|s| {
+            node_progress(
+                s,
+                &warp.health_snapshot(),
+                if startup_attempt.is_authentication_retry() {
+                    GateStage::Negotiating
+                } else {
+                    GateStage::ConnectingServer
+                },
+            );
+            s.network = None;
+            s.current_profile = profile.summary.clone();
+            s.current_node = current_node;
+        });
         let proton_source = profile.summary.as_ref().is_some_and(|summary| {
             summary.source == usque_core::chain_exit::ChainSource::ProtonVpn
         });
@@ -411,16 +654,6 @@ impl GateDriver {
             .ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
         let cancellation = CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
-        status_tx.send_modify(|s| {
-            s.stage = if startup_attempt.is_authentication_retry() {
-                GateStage::Negotiating
-            } else {
-                GateStage::ConnectingServer
-            };
-            s.failure = None;
-            s.network = None;
-            s.current_profile = profile.summary.clone();
-        });
         let status = status_tx.subscribe();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (admission, admitted) = watch::channel(false);
@@ -433,6 +666,7 @@ impl GateDriver {
             None => (None, None),
         };
         let native_input = native.input();
+        let (replied, reply) = watch::channel(false);
         #[cfg(feature = "wireguard")]
         let (proton_recovery, proton_requests) = tokio::sync::mpsc::channel(1);
         let diagnostic_id = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -440,6 +674,8 @@ impl GateDriver {
             diagnostic_id,
             connection_deadline,
             startup_attempt,
+            node,
+            replied,
             native,
             transport_output,
             ip_output,
@@ -501,11 +737,13 @@ impl GateDriver {
         let result = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => {
-                tracing::info!(gate_event = "STARTUP_CANCELLED", "VPN Gate startup cancelled");
-                driver.shutdown().await;
+                tracing::info!(gate_event = "STARTUP_CANCELLED", "Chain startup cancelled");
+                if !driver.shutdown().await {
+                    return Err(TransportError::VpnGate(GateFailure::Cleanup));
+                }
                 return Err(TransportError::TunnelClosed);
             }
-            result = tokio::time::timeout_at(deadline, ready_rx) => result,
+            result = until_ready(ready_rx, reply, deadline) => result,
         };
         match result {
             Ok(Ok(Ok((runtime, network)))) => {
@@ -514,7 +752,7 @@ impl GateDriver {
             }
             other => {
                 if other.is_err() {
-                    tracing::warn!(gate_event = "STARTUP_TIMEOUT", "VPN Gate startup failed");
+                    tracing::warn!(gate_event = "STARTUP_TIMEOUT", "Chain startup timed out");
                 }
                 let reason = match other {
                     Ok(Ok(Err(reason))) => reason,
@@ -523,12 +761,7 @@ impl GateDriver {
                 let stopped = driver.shutdown().await;
                 // A pending native worker is not a completed attempt. Stop the
                 // chain instead of starting another worker alongside it.
-                let reason = if !stopped {
-                    GateFailure::Cleanup
-                } else {
-                    reason
-                };
-                Err(TransportError::VpnGate(reason))
+                Err(failed_attempt(&driver.status_tx, reason, stopped))
             }
         }
     }
@@ -548,8 +781,7 @@ impl GateDriver {
     pub(crate) fn fail(&self, reason: GateFailure) {
         self.cancel();
         self.status_tx.send_modify(|s| {
-            s.stage = GateStage::Error;
-            s.failure = Some(reason);
+            s.mark_error(reason, s.failure_source_for_attempt());
             s.network = None;
         });
     }
@@ -633,8 +865,12 @@ impl RenewalGuard {
         }
         self.admission.send_replace(false);
         self.status.send_modify(|status| {
-            status.stage = GateStage::Error;
-            status.failure = Some(reason);
+            let source = if status.warp_stage.as_deref() == Some("connected") {
+                Some(GateFailureSource::ProxyNode)
+            } else {
+                status.failure_source_for_attempt()
+            };
+            status.mark_error(reason, source);
             status.network = None;
         });
         self.cancellation.cancel();
@@ -653,11 +889,28 @@ impl Drop for GateDriver {
     }
 }
 
+/// The node behind an established country exit. Losing it while WARP is still
+/// connected sends the next round to a different node.
+pub(crate) struct CountryNode {
+    pub(crate) server: usque_core::vpngate::ServerSummary,
+    pub(crate) history: usque_core::vpngate::country::NodeHistory,
+}
+impl CountryNode {
+    fn lost(&self, status: &GateStatus) {
+        if status.failure_source == Some(GateFailureSource::ProxyNode) {
+            self.history.failed(&self.server);
+        }
+    }
+}
+
 type Startup = Result<(ManagedTunnelRuntime, FinalNetworkParameters), GateFailure>;
 struct Actor {
     diagnostic_id: u64,
     connection_deadline: Instant,
     startup_attempt: StartupAttempt,
+    node: Option<CountryNode>,
+    /// Set by the first packet the node sends back.
+    replied: watch::Sender<bool>,
     native: Session,
     transport_output: EventStream,
     ip_output: EventStream,
@@ -711,14 +964,34 @@ impl Actor {
             result
         };
         self.connected = false;
+        // However an established node of a country ends, another one can take
+        // over, so the chain reports a retryable loss.
+        let result = match result {
+            Err(reason)
+                if self.node.is_some()
+                    && self.ready.is_none()
+                    && reason != GateFailure::Cleanup =>
+            {
+                tracing::info!(
+                    gate_event = "COUNTRY_NODE_LOST",
+                    ?reason,
+                    "VPN Gate node was lost"
+                );
+                Err(GateFailure::Transport)
+            }
+            result => result,
+        };
         if let Err(reason) = result {
             publish_failure(
                 &self.status,
                 reason,
                 self.ready.is_some().then_some(self.startup_attempt),
+                &self.underlay_health.borrow(),
             );
             if let Some(ready) = self.ready.take() {
                 let _ = ready.send(Err(reason));
+            } else if let Some(node) = &self.node {
+                node.lost(&self.status.borrow());
             }
             if let Some(channels) = &self.channels {
                 let error = TransportError::VpnGate(reason);
@@ -832,6 +1105,13 @@ impl Actor {
                         self.reconnecting();
                         if let Some(connection) = self.connection.take() { connection.shutdown().await; }
                         let _ = self.native.input().transport_failed(self.generation).await;
+                    } else {
+                        self.status.send_modify(|s| {
+                            s.warp_stage = Some("connected".into());
+                            if s.stage == GateStage::ConnectingWarp {
+                                s.stage = GateStage::ConnectingServer;
+                            }
+                        });
                     }
                 }
                 changed = self.admitted.changed() => {
@@ -857,11 +1137,15 @@ impl Actor {
                     NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.status.send_modify(|s| {
                     s.generation = status_generation;
-                    s.stage = if self.startup_attempt.is_authentication_retry() {
-                        GateStage::Negotiating
-                    } else {
-                        GateStage::ConnectingServer
-                    };
+                    node_progress(
+                        s,
+                        &self.underlay_health.borrow(),
+                        if self.startup_attempt.is_authentication_retry() {
+                            GateStage::Negotiating
+                        } else {
+                            GateStage::ConnectingServer
+                        },
+                    );
                 });
                 self.connection = Some(Connection::start(
                     self.warp.clone(),
@@ -904,6 +1188,11 @@ impl Actor {
                 // The C ABI supplies library enum labels only, never free-form
                 // peer info, certificate subjects, endpoints or configuration.
                 tracing::info!(gate_event = %name, error, fatal, "VPN Gate protocol event");
+                // OpenVPN reports CONNECTING for the first packet it receives,
+                // and WireGuard CONNECTED for the handshake response.
+                if matches!(name.as_str(), "CONNECTING" | "CONNECTED") {
+                    self.replied.send_replace(true);
+                }
                 if name == "CONNECTED" {
                     let network = self.network.clone().ok_or(GateFailure::Configuration)?;
                     if !matches!(
@@ -928,12 +1217,9 @@ impl Actor {
                                 updates,
                                 crate::proton_vpn::local_agent::Parameters {
                                     local: network.ipv4.ok_or(GateFailure::Configuration)?,
-                                    mtu: if path.transport == usque_core::Transport::Http3 {
-                                        self.tcp_packet_budget
-                                            .map_or(network.mtu, |budget| network.mtu.min(budget))
-                                    } else {
-                                        network.mtu
-                                    },
+                                    mtu: self
+                                        .tcp_packet_budget
+                                        .map_or(network.mtu, |budget| network.mtu.min(budget)),
                                     generation: self.generation,
                                     startup_deadline: if self.channels.is_some() {
                                         Instant::now() + Duration::from_secs(35)
@@ -981,14 +1267,15 @@ impl Actor {
                 } else if name == "RECONNECTING" || name == "DISCONNECTED" {
                     self.reconnecting();
                 } else if error || fatal {
-                    let reason = event_failure(&name);
+                    let reason = event_failure(&name, fatal);
                     if fatal || !reason.retryable() {
                         return Err(reason);
                     }
                     self.reconnecting();
                 } else if name == "CONNECTING" {
-                    self.status
-                        .send_modify(|s| s.stage = GateStage::Negotiating);
+                    self.status.send_modify(|s| {
+                        node_progress(s, &self.underlay_health.borrow(), GateStage::Negotiating)
+                    });
                 }
             }
             Event::Stopped => return Err(GateFailure::Transport),
@@ -1039,11 +1326,7 @@ impl Actor {
                         {
                             continue;
                         }
-                        let packet = crate::chain_mss::clamp(
-                            packet,
-                            tcp_packet_budget,
-                            health.borrow().path().transport,
-                        );
+                        let packet = crate::chain_mss::clamp(packet, tcp_packet_budget);
                         let length = packet.len();
                         match input
                             .send_ip_owned(
@@ -1075,7 +1358,6 @@ impl Actor {
         let input = self.native.input();
         let cancel = self.cancellation.clone();
         let admitted = self.admitted.clone();
-        let health = self.underlay_health.clone();
         let packet_ready = self.packet_ready.clone();
         #[cfg(feature = "wireguard")]
         let agent_route = self.agent_route.clone();
@@ -1134,11 +1416,7 @@ impl Actor {
                                     {
                                         continue;
                                     }
-                                    let packet = crate::chain_mss::clamp(
-                                        packet,
-                                        tcp_packet_budget,
-                                        health.borrow().path().transport,
-                                    );
+                                    let packet = crate::chain_mss::clamp(packet, tcp_packet_budget);
                                     if let Err(packet) = batch.push_back(packet) {
                                         pending = Some(Event::IpPacket {
                                             generation: current,
@@ -1235,6 +1513,8 @@ impl Actor {
                 GateStage::ConfiguringNetwork
             };
             s.failure = None;
+            s.failure_source = None;
+            s.warp_stage = Some(warp_stage(&self.underlay_health.borrow()).into());
             s.active_endpoint = admitted.then_some(self.remote);
             if admitted {
                 s.attempting_endpoint = None;
@@ -1254,11 +1534,15 @@ impl Actor {
         }
         self.connected = false;
         self.status.send_modify(|s| {
-            s.stage = if self.startup_attempt.is_authentication_retry() && self.ready.is_some() {
-                GateStage::Negotiating
-            } else {
-                GateStage::Reconnecting
-            };
+            node_progress(
+                s,
+                &self.underlay_health.borrow(),
+                if self.startup_attempt.is_authentication_retry() && self.ready.is_some() {
+                    GateStage::Negotiating
+                } else {
+                    GateStage::Reconnecting
+                },
+            );
         });
         if let Some(channels) = &self.channels {
             let path = self.path();
@@ -1278,21 +1562,51 @@ fn publish_failure(
     status: &watch::Sender<GateStatus>,
     reason: GateFailure,
     startup_attempt: Option<StartupAttempt>,
+    health: &RuntimeHealth,
 ) {
-    // Only failures eligible for another startup attempt are hidden. Established
-    // failures and the last failed attempt still reach normal chain cleanup.
-    if startup_attempt.is_some_and(|attempt| attempt.next(reason).is_some()) {
+    // Failures eligible for another startup attempt or another node are hidden.
+    // Established failures and the last failed attempt still reach cleanup.
+    if startup_attempt
+        .is_some_and(|attempt| attempt == StartupAttempt::Node || attempt.next(reason).is_some())
+    {
         return;
     }
     status.send_modify(|s| {
-        s.stage = GateStage::Error;
-        s.failure = Some(reason);
+        s.warp_stage = Some(warp_stage(health).into());
+        let source = match reason {
+            GateFailure::Configuration | GateFailure::Cleanup => Some(GateFailureSource::Local),
+            _ if s.failure_source.is_some() => s.failure_source,
+            _ if matches!(health, RuntimeHealth::Connected { .. })
+                && s.stage == GateStage::Connected =>
+            {
+                Some(GateFailureSource::ProxyNode)
+            }
+            _ => s.failure_source_for_attempt(),
+        };
+        s.mark_error(reason, source);
         s.network = None;
     });
 }
 
-fn event_failure(name: &str) -> GateFailure {
+fn failed_attempt(
+    status: &watch::Sender<GateStatus>,
+    reason: GateFailure,
+    stopped: bool,
+) -> TransportError {
+    if stopped {
+        return TransportError::VpnGate(reason);
+    }
+    // Cleanup bars any successor. Preserve the failure that led to shutdown
+    // in the attempt history, without counting cleanup as another dial.
+    status.send_modify(|s| s.attempt_failures.push(reason));
+    TransportError::VpnGate(GateFailure::Cleanup)
+}
+
+fn event_failure(name: &str, fatal: bool) -> GateFailure {
     match name {
+        // OpenVPN schedules its own redial for a peer RESTART. Keep the
+        // actor alive to receive the next Dial, with packet admission closed.
+        "CLIENT_RESTART" if !fatal => GateFailure::Transport,
         "AUTH_FAILED" => GateFailure::Authentication,
         "CERT_VERIFY_FAIL" | "TLS_VERSION_MIN" | "TLS_CERT_VERIFY_FAIL" | "TLS_ALERT" => {
             GateFailure::Certificate
@@ -1417,18 +1731,20 @@ impl Connection {
                         Ok::<(), std::io::Error>(())
                     };
                     let send = async {
+                        let mut batch = VecDeque::with_capacity(MAX_TRANSPORT_BATCH);
                         loop {
-                            let packet = packets
-                                .transport(generation)
+                            packets
+                                .transport_batch(generation, false, &mut batch)
                                 .await
                                 .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
+                            let n = batch.len();
                             socket
-                                .send_owned(packet)
+                                .send_batch(&mut batch)
                                 .await
                                 .map_err(std::io::Error::from)?;
                             counts
                                 .sent
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                         }
                         #[allow(unreachable_code)]
                         Ok::<(), std::io::Error>(())
@@ -1436,7 +1752,7 @@ impl Connection {
                     return tokio::select! { result = receive => result, result = send => result };
                 }
                 let stream = warp
-                    .connect_address(remote, &cancel, Instant::now() + Duration::from_secs(15))
+                    .connect_carrier(remote, &cancel, Instant::now() + Duration::from_secs(15))
                     .await
                     .map_err(|error| {
                         tracing::warn!(gate_event = "TCP_DIAL_FAILED", failure_kind = ?error, "VPN Gate WARP dial failed");
@@ -1450,12 +1766,13 @@ impl Connection {
                     .transport_connected(generation)
                     .await
                     .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
-                let (mut reader, mut writer) = tokio::io::split(stream);
+                let (mut reader, mut writer) = framed_io(tokio::io::split(stream));
                 let sent_frames = std::sync::atomic::AtomicU64::new(0);
                 let received_frames = std::sync::atomic::AtomicU64::new(0);
                 let receive = async {
+                    let mut scratch = Vec::new();
                     loop {
-                        let packet = read_frame(&mut reader).await.inspect_err(|error| {
+                        let packet = read_frame_into(&mut reader, &mut scratch).await.inspect_err(|error| {
                             tracing::warn!(gate_event = "TCP_READ_FAILED", io_error_kind = ?error.kind(), "VPN Gate framed transport failed");
                         })?;
                         received_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1468,15 +1785,17 @@ impl Connection {
                     Ok::<(), std::io::Error>(())
                 };
                 let send = async {
+                    let mut batch = VecDeque::with_capacity(MAX_TRANSPORT_BATCH);
                     loop {
-                        let packet = packets
-                            .transport(generation)
+                        packets
+                            .transport_batch(generation, true, &mut batch)
                             .await
                             .map_err(|_| std::io::ErrorKind::ConnectionAborted)?;
-                        write_frame(&mut writer, &packet).await.inspect_err(|error| {
+                        let n = batch.len();
+                        write_frames(&mut writer, batch.drain(..)).await.inspect_err(|error| {
                             tracing::warn!(gate_event = "TCP_WRITE_FAILED", io_error_kind = ?error.kind(), "VPN Gate framed transport failed");
                         })?;
-                        sent_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        sent_frames.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     }
                     #[allow(unreachable_code)]
                     Ok::<(), std::io::Error>(())
@@ -1506,22 +1825,51 @@ impl Connection {
         let _ = self.task.await;
     }
 }
-async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+// A stack read or write is a request/response transaction. Read across
+// consecutive records and combine already-ready frames in a bounded write.
+// Larger records use the usual partial I/O fallback.
+fn framed_io<R: AsyncRead, W: AsyncWrite>(
+    (reader, writer): (R, W),
+) -> (tokio::io::BufReader<R>, tokio::io::BufWriter<W>) {
+    (
+        tokio::io::BufReader::with_capacity(TRANSPORT_BUFFER_BYTES, reader),
+        tokio::io::BufWriter::with_capacity(TRANSPORT_BUFFER_BYTES, writer),
+    )
+}
+
+async fn read_frame_into<'a>(
+    reader: &mut (impl AsyncRead + Unpin),
+    scratch: &'a mut Vec<u8>,
+) -> std::io::Result<std::borrow::Cow<'a, [u8]>> {
     let length = usize::from(reader.read_u16().await?);
     if length == 0 {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    let mut packet = vec![0; length];
-    reader.read_exact(&mut packet).await?;
-    Ok(packet)
+    if length > TRANSPORT_BUFFER_BYTES {
+        // Do not retain space for a rare maximum-size control record.
+        let mut packet = vec![0; length];
+        reader.read_exact(&mut packet).await?;
+        return Ok(std::borrow::Cow::Owned(packet));
+    }
+    if scratch.len() < length {
+        scratch.resize(length.next_power_of_two(), 0);
+    }
+    reader.read_exact(&mut scratch[..length]).await?;
+    Ok(std::borrow::Cow::Borrowed(&scratch[..length]))
 }
-async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), packet: &[u8]) -> std::io::Result<()> {
-    let length = u16::try_from(packet.len())
-        .ok()
-        .filter(|v| *v != 0)
-        .ok_or(std::io::ErrorKind::InvalidData)?;
-    writer.write_u16(length).await?;
-    writer.write_all(packet).await?;
+async fn write_frames(
+    writer: &mut (impl AsyncWrite + Unpin),
+    packets: impl IntoIterator<Item = impl AsRef<[u8]>>,
+) -> std::io::Result<()> {
+    for packet in packets {
+        let packet = packet.as_ref();
+        let length = u16::try_from(packet.len())
+            .ok()
+            .filter(|v| *v != 0)
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        writer.write_u16(length).await?;
+        writer.write_all(packet).await?;
+    }
     writer.flush().await
 }
 
@@ -1540,6 +1888,95 @@ mod tests {
     use super::*;
     use crate::tcp::{DialError, FlowClass, TcpDialer, TcpIo, TcpStream, TcpTarget};
     use std::sync::Arc;
+
+    async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+        Ok(read_frame_into(reader, &mut Vec::new()).await?.into_owned())
+    }
+    async fn write_frame(
+        writer: &mut (impl AsyncWrite + Unpin),
+        packet: &[u8],
+    ) -> std::io::Result<()> {
+        write_frames(writer, [packet]).await
+    }
+
+    #[test]
+    fn country_nodes_hide_startup_failures_and_are_blamed_only_for_their_own_loss() {
+        let status = watch::channel(GateStatus {
+            stage: GateStage::Negotiating,
+            warp_stage: Some("connected".into()),
+            ..Default::default()
+        })
+        .0;
+        for reason in [
+            GateFailure::Transport,
+            GateFailure::Authentication,
+            GateFailure::Certificate,
+        ] {
+            assert_eq!(StartupAttempt::Node.next(reason), None);
+            let attempt = Some(StartupAttempt::Node);
+            publish_failure(&status, reason, attempt, &connected_warp());
+            assert_eq!(status.borrow().stage, GateStage::Negotiating);
+            assert_eq!(status.borrow().failure, None);
+        }
+        // Once established, the loss is a chain failure like any other.
+        for (warp, blamed) in [("connected", true), ("reconnecting", false)] {
+            let ip = "8.8.8.8".parse().unwrap();
+            let node = CountryNode {
+                server: usque_core::vpngate::ServerSummary {
+                    id: String::new(),
+                    hostname: String::new(),
+                    ip,
+                    country_code: Some("JP".into()),
+                    country_name: None,
+                    score: None,
+                    ping_ms: None,
+                    speed_bps: None,
+                    num_vpn_sessions: None,
+                    config_sha256: String::new(),
+                    unsupported_reason: None,
+                    protocol: None,
+                    pool: None,
+                    favorite: None,
+                },
+                history: Default::default(),
+            };
+            status.send_replace(GateStatus {
+                stage: GateStage::Reconnecting,
+                warp_stage: Some(warp.into()),
+                ..Default::default()
+            });
+            let source = status.borrow().failure_source_for_attempt();
+            status.send_modify(|s| s.mark_error(GateFailure::Transport, source));
+            node.lost(&status.borrow());
+            assert_eq!(node.history.recently_failed(ip), blamed, "{warp}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_node_that_answers_keeps_its_whole_budget() {
+        for (answers, seconds) in [(false, 10), (true, 35)] {
+            let started = Instant::now();
+            let (_ready, waiting) = oneshot::channel();
+            let (replied, reply) = watch::channel(false);
+            let answer = async {
+                tokio::time::sleep(Duration::from_secs(9)).await;
+                replied.send_replace(answers);
+            };
+            let (result, ()) = tokio::join!(
+                until_ready(waiting, reply, started + Duration::from_secs(35)),
+                answer
+            );
+            assert!(result.is_err());
+            assert_eq!(started.elapsed(), Duration::from_secs(seconds));
+        }
+        // A worker that ends reports its reason at once.
+        let (ready, waiting) = oneshot::channel();
+        let (replied, reply) = watch::channel(false);
+        drop(replied);
+        assert!(ready.send(Err(GateFailure::Authentication)).is_ok());
+        let result = until_ready(waiting, reply, Instant::now() + Duration::from_secs(35)).await;
+        assert!(matches!(result, Ok(Ok(Err(GateFailure::Authentication)))));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn candidates_only_continue_after_completed_retriable_failures() {
@@ -1630,8 +2067,9 @@ mod tests {
             _: TcpTarget,
             _: Instant,
             _: &CancellationToken,
-            _: FlowClass,
+            class: FlowClass,
         ) -> Result<TcpStream, DialError> {
+            assert_eq!(class, FlowClass::TunnelCarrier);
             self.dialed.notify_one();
             if !self.connected {
                 return std::future::pending().await;
@@ -1716,6 +2154,65 @@ mod tests {
         assert!(crate::chain_mss::packet_budget(ChainProtocol::OpenvpnUdp, false).is_some());
     }
 
+    #[test]
+    fn only_a_nonfatal_peer_restart_can_resume_the_openvpn_session() {
+        assert_eq!(
+            event_failure("CLIENT_RESTART", false),
+            GateFailure::Transport
+        );
+        assert!(!event_failure("CLIENT_RESTART", true).retryable());
+        for name in [
+            "CLIENT_HALT",
+            "AUTH_FAILED",
+            "CERT_VERIFY_FAIL",
+            "TUN_ERROR",
+            "UNKNOWN",
+        ] {
+            assert!(!event_failure(name, false).retryable(), "{name}");
+            assert!(!event_failure(name, true).retryable(), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_after_packet_loss_waits_for_shutdown_and_preserves_the_cause() {
+        let loss = TransportError::VpnGate(GateFailure::Transport).failure(None, None);
+        assert_eq!(
+            loss.code,
+            usque_core::TransportFailureCode::PacketReceiveFailed
+        );
+        assert!(loss.retryable);
+        for stopped in [false, true] {
+            let (status, _) = watch::channel(GateStatus::default());
+            let (_warp, health) = watch::channel(connected_warp());
+            let mut attempts = 0;
+            let result = crate::gate_selection::dial_fixed(
+                true,
+                Some(&status),
+                health,
+                &CancellationToken::new(),
+                Instant::now() + Duration::from_secs(60),
+                || {
+                    attempts += 1;
+                    std::future::ready(if attempts == 1 {
+                        Err(failed_attempt(&status, GateFailure::Transport, stopped))
+                    } else {
+                        Ok(())
+                    })
+                },
+            )
+            .await;
+            if stopped {
+                result.unwrap();
+                assert_eq!(attempts, 2);
+            } else {
+                let failure = result.unwrap_err().failure(None, None);
+                assert!(!failure.retryable);
+                assert_eq!(attempts, 1);
+                assert_eq!(status.borrow().attempt_failures, [GateFailure::Transport]);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_joins_worker_during_dial_and_tls_wait() {
         let ca = include_str!("../../usque-openvpn/tests/fixtures/ca.crt");
@@ -1768,6 +2265,7 @@ mod tests {
                             attempt,
                             None,
                             Instant::now() + Duration::from_secs(180),
+                            None,
                             #[cfg(feature = "wireguard")]
                             None,
                         )
@@ -1805,15 +2303,60 @@ mod tests {
     }
     #[tokio::test]
     async fn framing_survives_partial_writes_and_consecutive_frames() {
-        let (mut writer, mut reader) = tokio::io::duplex(3);
+        let (mut reader, mut writer) = framed_io(tokio::io::duplex(3));
         let sender = tokio::spawn(async move {
-            write_frame(&mut writer, &[7; 100]).await.unwrap();
-            write_frame(&mut writer, &[8; 9]).await.unwrap();
+            write_frames(&mut writer, [&[7; 100][..], &[8; 9][..]])
+                .await
+                .unwrap();
         });
         assert_eq!(read_frame(&mut reader).await.unwrap(), vec![7; 100]);
         assert_eq!(read_frame(&mut reader).await.unwrap(), vec![8; 9]);
         sender.await.unwrap();
         assert!(read_frame(&mut reader).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn frame_scratch_is_reused_without_retaining_a_maximum_record() {
+        let (mut reader, mut writer) = framed_io(tokio::io::duplex(128 * 1024));
+        let maximum = vec![0x77; usize::from(u16::MAX)];
+        let packets = [
+            &[0x11; 1500][..],
+            &[0x22; 70][..],
+            &maximum[..],
+            &[0x33; 1500][..],
+        ];
+        write_frames(&mut writer, packets).await.unwrap();
+        let mut scratch = Vec::new();
+        let first = read_frame_into(&mut reader, &mut scratch).await.unwrap();
+        assert_eq!(first.as_ref(), packets[0]);
+        let ptr = first.as_ptr();
+        for expected in &packets[1..] {
+            let frame = read_frame_into(&mut reader, &mut scratch).await.unwrap();
+            assert_eq!(frame.as_ref(), *expected);
+            if expected.len() > TRANSPORT_BUFFER_BYTES {
+                assert!(matches!(frame, std::borrow::Cow::Owned(_)));
+            } else {
+                assert_eq!(frame.as_ptr(), ptr);
+            }
+        }
+        assert!(scratch.capacity() <= TRANSPORT_BUFFER_BYTES);
+    }
+    #[tokio::test]
+    async fn buffered_frames_preserve_the_maximum_record_and_flush_the_first_record() {
+        let (mut reader, mut writer) = framed_io(tokio::io::duplex(128 * 1024));
+        write_frame(&mut writer, &[7; 14]).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), read_frame(&mut reader))
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![7; 14]
+        );
+        let oversized = vec![1; usize::from(u16::MAX) + 1];
+        assert!(write_frame(&mut writer, &oversized).await.is_err());
+        let maximum = &oversized[1..];
+        write_frame(&mut writer, maximum).await.unwrap();
+        assert_eq!(read_frame(&mut reader).await.unwrap(), maximum);
     }
     #[tokio::test]
     async fn rejects_empty_and_truncated_frames() {
@@ -1836,8 +2379,8 @@ mod tests {
         assert_eq!(network.dns_servers.len(), 1);
         assert!(packet_family_supported(&network, &[0x45]));
         assert!(!packet_family_supported(&network, &[0x60]));
-        assert!(!event_failure("AUTH_FAILED").retryable());
-        assert!(!event_failure("CERT_VERIFY_FAIL").retryable());
+        assert!(!event_failure("AUTH_FAILED", true).retryable());
+        assert!(!event_failure("CERT_VERIFY_FAIL", true).retryable());
     }
     #[test]
     fn broadcast_only_pushed_dns_leaves_the_configured_fallback_available() {

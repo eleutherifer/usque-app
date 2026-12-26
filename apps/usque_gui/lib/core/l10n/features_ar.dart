@@ -31,6 +31,8 @@ const Map<String, String> kUiWorkflowAr = <String, String>{
   'discard_changes_body': 'ستُفقد التعديلات غير المطبَّقة.',
   'keep_editing': 'مواصلة التحرير',
   'discard_changes': 'تجاهل التغييرات',
+  'listener_port_conflict':
+      'يستخدم {protocol} المنفذ {port} على هذا العنوان بالفعل.',
   'invalid_port': 'أدخل منفذًا من 1 إلى 65535.',
   'listener_exposure': 'عناوين المستمع تسمح بالوصول من الشبكة المحلية',
   'invalid_ipv4': 'أدخل عنوان IPv4 صالحًا، مثل 127.0.0.1.',
@@ -453,6 +455,22 @@ const Map<String, String> kChainAr = <String, String>{
   'file_busy': 'منتقي الملفات مفتوح بالفعل.',
   'connected': 'متصل',
   'connecting': 'جارٍ الاتصال',
+  'connecting_warp': 'جارٍ الاتصال بـ WARP',
+  'connecting_node': 'جارٍ الاتصال بعقدة الوكيل',
+  'configuring_network': 'جارٍ إعداد الشبكة',
+  'reconnecting_warp': 'جارٍ إعادة الاتصال بـ WARP',
+  'reconnecting_node': 'جارٍ إعادة الاتصال بعقدة الوكيل',
+  'warp_failed': 'تعذّر الاتصال بـ WARP',
+  'node_failed': 'تعذّر الاتصال بعقدة الوكيل',
+  'node_error':
+      'نجح الاتصال بـ WARP، لكن تعذّر الاتصال بعقدة الوكيل. تحقّق من إعدادات العقدة أو اختر عقدة أخرى.',
+  'node_auth_error':
+      'نجح الاتصال بـ WARP، لكن فشلت المصادقة لدى عقدة الوكيل. تحقّق من بيانات تسجيل الدخول إلى العقدة.',
+  'node_certificate_error':
+      'نجح الاتصال بـ WARP، لكن تعذّر التحقّق من شهادة عقدة الوكيل. تحقّق من إعدادات العقدة.',
+  'node_protocol_error':
+      'نجح الاتصال بـ WARP، لكن فشل التفاوض مع عقدة الوكيل. تحقّق من بروتوكول العقدة وإعداداتها.',
+  'unknown_chain_error': 'تعذّر تحديد الخطوة التي فشلت. شغّل التشخيص.',
   'error': 'فشل الاتصال',
   'no_selection': 'لم يُختر إعداد',
   'l4': 'يتطلب هذا الإعداد UDP، وهو ما لا يدعمه L4.',
@@ -474,6 +492,7 @@ const Map<String, String> kChainAr = <String, String>{
       'اختر إعدادًا آخر أو امسح الاختيار المحفوظ قبل حذف هذا الإعداد.',
   'stale_revision': 'تغيّر الإعداد. حدّث القائمة ثم أعد المحاولة.',
   'secure_storage_failed': 'تعذّرت قراءة الإعدادات المحفوظة أو كتابتها.',
+  'invalid_syntax': 'تحقق من عنوان القسم أو استخدم الصيغة «المفتاح = القيمة».',
   'invalid_configuration': 'الإعداد غير صالح أو يتضمن خيارات غير مدعومة.',
   'looks_like_wireguard':
       'يبدو هذا إعداد WireGuard. بدّل مصدر المخرج إلى WireGuard.',

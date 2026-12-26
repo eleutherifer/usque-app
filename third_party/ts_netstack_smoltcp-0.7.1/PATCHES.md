@@ -17,6 +17,14 @@ ownership still reclaims responses abandoned after allocation or delivery.
 Both blocked-command pumping and cancellation reaping respect the upstream
 completion flag; a creation with no owner is reclaimed even if that flag is set.
 
+After egress, both polling paths drain pending TCP closes even when a timer
+expires without producing a packet. Only closed sockets no longer owned by a
+one-shot listener release their budget. The pending vector reuses its storage,
+and the advisory buffer metrics include the remaining close count. This does
+not shorten TIME_WAIT or report synthetic I/O progress. The local adapter
+uses `ShutdownWrite` for FIN and queues final cleanup when its reader drops.
+This prevents reuse of the socket slot while it can still receive data.
+
 The private MASQUE stack can opt into `SetTcpPacketBudget`, a revisioned control
 command that sets separate IPv4/IPv6 TCP IP packet bounds. It validates both
 families before mutation, ignores old revisions and updates existing connected
@@ -65,6 +73,11 @@ socket slot is not recycled until that unique listener token is released;
 late stream cleanup therefore cannot abort a different socket that reused its
 index. Cancelled response delivery also reclaims the allocated listener/socket.
 
+The accept pump counts persistent listeners and leaves one-shot owners alone.
+Explicit Accept commands still drive one-shot sockets. TCP commands and pending
+closes check the current slot through smoltcp's typed lookup, preserving the
+existing cancellation and ownership checks.
+
 L4 cleanup uses the additive `try_request_nonblocking` entry point. It reports
 queue saturation as `TryRequestError::Full`, distinct from a closed stack;
 the legacy best-effort entry point remains source-compatible. This lets the
@@ -109,3 +122,11 @@ order, and an abandoned public receive waiter.
 The new bind participates in the same cancelled-creation reclamation as the
 original bind. Invalid dimensions are rejected before allocation. This changes
 bounded in-memory buffering, with no physical socket, routing or platform change.
+
+The private UDP ready commands accept an ordered prefix of up to 16 packets
+and 64 KiB per send, return the unsent suffix and drain up to 16 immediately
+available packets per receive. They use the existing command queue and do
+not wait to fill a batch. The additive TCP connect commands select a smaller
+control socket or a larger tunnel carrier when the existing budget allows.
+Both participate in the existing creation, cancellation and release accounting.
+The default connect and the public single-packet UDP commands remain available.

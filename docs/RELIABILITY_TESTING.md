@@ -120,6 +120,20 @@ fallback. Deterministic replacement and abort fixtures do not prove native WFP
 restoration or absence of traffic leaks; those require the isolated environments.
 Hot Gate transitions retain their existing guard and refresh final configuration.
 
+For issue #235, run the Windows 10 22H2 snapshot VM with an independent
+management channel. Compare a protected dual-stack session before and after
+hot TUN detach, Disconnect, full exit, service restart and reboot. Independently
+enumerate the ordinary and replacement providers on both ALE authorization
+layers, including disabled rules. Confirm that no persistent rules remain
+after completed cleanup and that direct IPv4, IPv6, DNS, routes and system
+proxy return to the captured baseline. Repeat with a v0.4.0 provider, one
+remaining rule, missing and unreadable journals, and delayed cleanup. Without
+ownership proof the Agent must report blocked recovery and retain protection.
+Verify that an active owner, a new generation and a pending replacement cannot
+be released by a stale retry. The external network observer must check for
+traffic leaks during these transitions. Inert fixtures alone cannot establish
+these results.
+
 Schema v3 separates the managed device (creating, idle, in use, retiring or
 recovery required; an absent record means absent) from each connection
 transaction. A transaction binds a device ID and generation. Creation, binding
@@ -174,13 +188,28 @@ wait for the same cleanup.
 
 Wintun removal first observes the exact journaled interface and PnP identity.
 Both must be absent before cleanup succeeds. Closing a handle gets a two-second
-observation grace; an exact-device removal request then has a ten-second total
-observation window per pass. Successful requests are retained per adapter GUID
+observation grace within a ten-second total observation window per pass.
+An existing device can receive an exact-device removal request. If PnP has
+already removed the device and only the verified interface remains, the Agent
+can [request Windows network setup](windows-lifecycle.md#wintun-retirement-after-a-long-session).
+Successful device removal requests are retained per adapter GUID
 in the running Agent, so later automatic passes observe rather than repeatedly
 issuing DIF_REMOVE. These are observation bounds, not a claim that Windows
 native calls can be forcibly cancelled. Inspection errors remain unknown,
 never absence. A request error followed by verified absence is idempotent
 success. A fresh Agent may safely retry the exact journaled device.
+
+For the #221 regression use a dedicated Windows snapshot VM with an independent
+control channel. Include a bare adapter, a short session and a dual-stack
+session with traffic and Kill Switch both enabled and disabled. For the long
+cases, observe `NetSetupSvc` stopping naturally before full exit. A timed wait
+alone does not establish this precondition. Also recover an old device-only
+receipt for which PnP has gone and the interface remains. Before creating
+another adapter, use an independent process to verify absence of the exact
+SWD instance and the GUID, alias and LUID in the interface table. Verify a
+clean journal and compare the platform baseline. Check the negative path
+with simulated SCM denial or a start that never removes the row. Either
+must retain pending cleanup if the interface remains.
 
 Connect and Retry share a live Agent recovery preflight on connections that
 need the Agent. This includes the first connection after an Engine restart;
@@ -201,9 +230,13 @@ The Agent writes bounded, non-authoritative `recovery-events-v1.jsonl` beside
 its protected journal (at most 1 MiB). It records step results, durations,
 allowlisted API names, numeric errors and optional device/interface observations,
 not raw messages, receipts, addresses or identities. Logging failure never
-prevents cleanup. True uninstall removes the fixed `Usque\agent` directory,
-including both evidence files (`recovery-events-v1.jsonl` and
-`recovery-trace-v1.jsonl`), only after the authoritative journal is clean. An
+prevents cleanup. Release builds abort on panic and a Windows service has no
+standard error, so the Agent also appends `agent-panic-v1.jsonl` (at most
+16 KiB). Each line holds only the Agent version, thread label and a
+repository- or crate-relative source location, never the panic message.
+True uninstall removes the fixed `Usque\agent` directory, including all
+evidence files (`recovery-events-v1.jsonl`, `recovery-trace-v1.jsonl` and
+`agent-panic-v1.jsonl`), only after the authoritative journal is clean. An
 unfinished or unreadable journal is retained together with its evidence. Engine logs mirror allowlisted adapter
 failure details, while the UI shows localized cleanup context without raw data.
 

@@ -33,7 +33,7 @@ pub struct PoolMetadata {
     pub in_pool: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct FileDescriptor {
     pub bytes: usize,
     pub sha256: String,
@@ -349,6 +349,16 @@ impl PoolCatalogue {
                 .map_err(|_| DirectoryError::InvalidDirectory)?,
         })
     }
+    /// A refresh often finds the same pool files behind the index. An equal
+    /// descriptor names exactly the bytes that are already saved.
+    pub(super) fn file(&self, path: &str, wanted: &FileDescriptor) -> Option<&[u8]> {
+        let bytes = match path {
+            SERVERS_PATH => self.servers_json.as_bytes(),
+            COUNTRIES_PATH => self.countries_json.as_bytes(),
+            _ => return None,
+        };
+        (self.index.files.get(path) == Some(wanted)).then_some(bytes)
+    }
     pub(super) fn selected(&self, selection: &Selection) -> Result<&PoolServer, DirectoryError> {
         self.nodes
             .iter()
@@ -369,7 +379,88 @@ struct PoolCache {
     fetched_at_unix_ms: u64,
     skip_raw: bool,
 }
+impl ServerSummary {
+    pub(super) fn verified_for_region(&self, country: &str, now_ms: i64) -> bool {
+        const DAY_MS: i64 = 86_400_000;
+        self.country_code.as_deref() == Some(country)
+            && self.unsupported_reason.is_none()
+            && self.pool.as_ref().is_some_and(|m| {
+                // The upstream CSV is a partial snapshot. Membership in the
+                // public pool and the verdict for this configuration are
+                // authoritative, even when a later CSV omits the server.
+                m.in_pool
+                    && m.vpn_status == VpnProbeStatus::Verified
+                    && m.vpn_checked_at
+                        .as_deref()
+                        .and_then(|s| timestamp(s).ok())
+                        .is_some_and(|checked| {
+                            (0..=DAY_MS).contains(&now_ms.saturating_sub(checked))
+                        })
+            })
+    }
+}
+
+pub(super) fn select_region_nodes(
+    entries: impl IntoIterator<Item = Result<ServerSummary, DirectoryError>>,
+    country: &str,
+    excluded: &HashSet<String>,
+    now_ms: i64,
+) -> Result<Vec<ServerSummary>, DirectoryError> {
+    let mut servers = Vec::new();
+    for entry in entries {
+        let summary = entry?;
+        if summary.verified_for_region(country, now_ms) && !excluded.contains(&summary.id) {
+            servers.push(summary);
+        }
+    }
+    // Prefer currently advertised nodes, then fill remaining slots from
+    // the same verified pool. Never use favorite or legacy-only entries.
+    let advertised =
+        |s: &ServerSummary| s.pool.as_ref().is_some_and(|m| m.present_in_latest_source);
+    servers.sort_by(|a, b| {
+        advertised(b)
+            .cmp(&advertised(a))
+            .then_with(|| ListSort::Latency.compare(a, b))
+    });
+    let mut seen = HashSet::new();
+    servers.retain(|s| seen.insert(s.ip.to_canonical()));
+    servers.truncate(crate::exit_region::MAX_NODES);
+    Ok(servers)
+}
+
 impl CatalogueStore {
+    /// Read the public snapshot directly. A favorite can be eligible only by
+    /// virtue of its public entry and is never promoted by its favorite flag.
+    /// `excluded` holds server IDs that must not take a slot.
+    pub fn region_candidates(
+        &self,
+        country: &str,
+        excluded: &HashSet<String>,
+    ) -> Result<Vec<ServerSummary>, DirectoryError> {
+        Ok(self
+            .cached_region_candidates(country, excluded)?
+            .unwrap_or_default())
+    }
+
+    /// No local pool means the user has not downloaded the public list yet.
+    /// Only an existing pool can trigger a subsequent automatic refresh.
+    pub fn cached_region_candidates(
+        &self,
+        country: &str,
+        excluded: &HashSet<String>,
+    ) -> Result<Option<Vec<ServerSummary>>, DirectoryError> {
+        let Some((pool, ..)) = self.load_pool()? else {
+            return Ok(None);
+        };
+        select_region_nodes(
+            pool.nodes.into_iter().map(|node| node.summary()),
+            country,
+            excluded,
+            crate::UtcTimestamp::now().timestamp_millis(),
+        )
+        .map(Some)
+    }
+
     pub(super) fn load_pool(
         &self,
     ) -> Result<Option<(PoolCatalogue, u64, String, bool)>, DirectoryError> {

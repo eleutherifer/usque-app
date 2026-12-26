@@ -182,6 +182,12 @@ avoid deleting the entire `target/` tree.
 
 Every `unsafe` block needs a `// SAFETY:` comment that states the invariants. A public unsafe API needs a rustdoc `# Safety` section.
 
+Release builds use `panic = "abort"`, so a panic ends the process. Fallbacks
+based on `catch_unwind`, a panicked `JoinHandle` or jni's panic-to-exception
+conversion run only in unwinding test and development builds; production code
+must return errors instead of relying on them. The Engine log, the Agent panic
+record and Android logcat keep only a sanitized panic location.
+
 Userspace TCP budget or pinned stack changes also run the dependency tests;
 workspace tests do not execute dependency unit tests. On Windows, initialize
 the native environment through the Windows Rust helper before these commands.
@@ -203,6 +209,21 @@ TUN and is excluded from production builds.
 python tool/check_openvpn_sources.py
 cargo clippy -p usque-openvpn --all-targets --features interop-test --locked -- -D warnings
 cargo test -p usque-openvpn --features interop-test --locked
+```
+
+Changes under `companions/cloudflared` or `crates/usque-engine/src/tunnel_host`
+also run the connector tests and start a real connector inside the Engine's
+sandbox. These commands need Go 1.27.5, use no credentials and register no
+tunnel. The Rust test is ignored in the generic suite. See the
+[connector guide](companions/cloudflared/README.md) for the license notice.
+
+```shell
+python -m unittest discover -s companions/cloudflared -p "test_*.py"
+python companions/cloudflared/build.py test
+python companions/cloudflared/build.py vet
+python companions/cloudflared/build.py build
+USQUE_TUNNEL_HOST_IMAGE="$PWD/companions/cloudflared/.build/usque-cloudflared" \
+  cargo test --locked -p usque-engine --lib a_real_connector_starts -- --ignored
 ```
 
 ### Flutter and Dart
@@ -351,7 +372,7 @@ Verify compression, native-library hashes, extraction settings, ELF/ZIP alignmen
 and the build-only signer when comparing local packaging changes. Debug packaging
 retains its existing behavior.
 
-Kotlin compiler warnings and Android lint warnings are errors. ktlint is pinned through `org.jlleitschuh.gradle.ktlint` `14.2.0` and ktlint `1.8.0`.
+Kotlin compiler warnings and Android lint warnings are errors. ktlint is pinned through `org.jlleitschuh.gradle.ktlint` `15.0.1` and ktlint `1.8.0`.
 
 ### Python tooling
 
@@ -361,6 +382,10 @@ ruff check tool
 ruff format --check tool
 python -m unittest discover -s tool -p "test_*.py" -v
 ```
+
+CI also installs `tool/macos_dmg_requirements.lock` with
+`--require-hashes --only-binary=:all:` for this suite. Without it, the macOS
+disk-image `.DS_Store` round-trip test is skipped locally; report that skip as not run.
 
 Security-rule suppressions such as `S603` or `S607` must be per-line and include a short reason. Do not add a global Ruff or Bandit suppression.
 

@@ -14,6 +14,8 @@ use zeroize::Zeroizing;
 use crate::identity::IdentityProvider;
 
 mod account;
+mod private_network;
+pub use private_network::{PrivateNetwork, is_mesh_device_ip};
 #[cfg(test)]
 mod bypass_tests;
 mod congestion;
@@ -42,7 +44,7 @@ pub use routing::{
 };
 pub use tls_fingerprint::TlsFingerprint;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 30;
+pub const CURRENT_SCHEMA_VERSION: u32 = 31;
 pub const MAX_MASQUE_CONNECTIONS: u8 = 8;
 
 pub const fn default_masque_connections() -> u8 {
@@ -234,6 +236,14 @@ impl AppConfig {
     /// updating the shared port, SNI, and remaining network settings.
     pub fn upsert_runtime_profile(&mut self, incoming: Profile) -> Result<Profile, ConfigError> {
         let mut incoming = incoming;
+        // A legacy whole-profile replacement must not silently drop a strict
+        // region. Current clients disable it explicitly or use a field mask.
+        if self.account(incoming.id).is_some()
+            && self.network.exit_region.is_some()
+            && incoming.exit_region.is_none()
+        {
+            return Err(ConfigError::InvalidExitRegion);
+        }
         if self.account(incoming.id).is_some()
             && incoming.chain_exit.is_none()
             && self.network.chain_exit.as_ref().is_some_and(|s| {
@@ -260,6 +270,8 @@ impl AppConfig {
                     managed_endpoint_ips: None,
                     zero_trust_endpoint_override: None,
                     zero_trust_subscription_id: None,
+                    private_network: Default::default(),
+                    mesh_inbound: false,
                 });
             }
             Some(index) => {
@@ -335,6 +347,8 @@ impl AppConfig {
             managed_endpoint_ips,
             zero_trust_endpoint_override: None,
             zero_trust_subscription_id: None,
+            private_network: Default::default(),
+            mesh_inbound: false,
         });
         let profile = self
             .runtime_profile(id)
@@ -362,6 +376,20 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_profiles(Profile::validate)
+    }
+
+    /// Also accept previously saved DNS lists that need correction before
+    /// use. All field, identity and catalog checks still run. Writes and
+    /// connection attempts must validate the effective exit as well.
+    pub fn validate_for_read(&self) -> Result<(), ConfigError> {
+        self.validate_profiles(Profile::validate_fields)
+    }
+
+    fn validate_profiles(
+        &self,
+        check: fn(&Profile) -> Result<(), ConfigError>,
+    ) -> Result<(), ConfigError> {
         if let Some(operation) = &self.initial_identity_operation {
             operation.validate()?;
             if self.account(operation.profile_id).is_none() {
@@ -412,6 +440,11 @@ impl AppConfig {
             if name.is_empty() || name.chars().count() > 64 {
                 return Err(ConfigError::InvalidProfileName);
             }
+            if (account.mesh_inbound || !account.private_network.is_empty())
+                && !self.is_zero_trust_account(account.id)
+            {
+                return Err(ConfigError::InvalidPrivateNetwork);
+            }
             if let Some(sub_id) = account.zero_trust_subscription_id
                 && (sub_id.is_nil()
                     || account.managed_endpoint_ips.is_none()
@@ -422,9 +455,7 @@ impl AppConfig {
             {
                 return Err(ConfigError::InvalidEndpointSubscription);
             }
-            network
-                .hydrate_for_tier(account, self.account_tier(account.id))
-                .validate()?;
+            check(&network.hydrate_for_tier(account, self.account_tier(account.id)))?;
         }
 
         if self.consumer_entitlements.len() > MAX_PROFILES {
@@ -637,6 +668,14 @@ pub struct Profile {
     /// numeric DNS servers and existing DNS-mode behavior.
     #[serde(default)]
     pub warp_dns: WarpDnsSettings,
+    /// Limit WARP exit traffic, independently of the MASQUE endpoint family.
+    #[serde(default)]
+    pub warp_ipv4_only: bool,
+    #[serde(default, skip_serializing_if = "PrivateNetwork::is_empty")]
+    pub private_network: PrivateNetwork,
+    /// Allow peer-initiated Mesh traffic only on this Zero Trust account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mesh_inbound: bool,
     pub allow_lan: bool,
     /// Block application UDP/443 on tunnel paths, after GEO direct routing.
     #[serde(default)]
@@ -661,6 +700,8 @@ pub struct Profile {
     pub vpn_gate: crate::vpngate::VpnGateSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_exit: Option<crate::chain_exit::ChainExitSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_region: Option<Box<crate::exit_region::ExitRegionSettings>>,
 }
 
 impl Default for Profile {
@@ -682,6 +723,9 @@ impl Default for Profile {
             dns_mode: DnsMode::Tunnel,
             dns_servers: default_dns_servers(),
             warp_dns: WarpDnsSettings::default(),
+            warp_ipv4_only: false,
+            private_network: Default::default(),
+            mesh_inbound: false,
             allow_lan: true,
             disable_quic: false,
             split_exclusions: Vec::new(),
@@ -694,6 +738,7 @@ impl Default for Profile {
             direct_dns: DirectDnsSettings::default(),
             vpn_gate: crate::vpngate::VpnGateSettings::default(),
             chain_exit: None,
+            exit_region: None,
         };
         profile.canonicalize_mode();
         profile
@@ -701,6 +746,19 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn uses_ipv4_only_warp_exit(&self) -> bool {
+        self.warp_ipv4_only && !self.chain_enabled()
+    }
+
+    /// For userspace sockets only. The OS must still capture IPv6 packets.
+    pub fn exit_ipv6(&self, assigned: Ipv6Addr) -> Ipv6Addr {
+        if self.uses_ipv4_only_warp_exit() {
+            Ipv6Addr::UNSPECIFIED
+        } else {
+            assigned
+        }
+    }
+
     pub fn uses_encrypted_warp_dns(&self) -> bool {
         !self.chain_enabled() && self.warp_dns.is_encrypted()
     }
@@ -723,16 +781,39 @@ impl Profile {
     }
     /// `mode` is the persisted projection of `frontends`.
     pub fn canonicalize_mode(&mut self) {
-        self.mode = if self.frontends.tunnel {
-            OperatingMode::Vpn
-        } else if self.frontends.http && !self.frontends.socks5 {
-            OperatingMode::HttpProxy
-        } else {
-            OperatingMode::Socks5
-        };
+        self.mode = self.frontends.operating_mode();
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_fields()?;
+        self.validate_warp_exit_dns()
+    }
+
+    /// Explicit bootstrap IPs replace the numeric WARP resolvers. An empty
+    /// bootstrap list instead needs those resolvers to look up the server.
+    /// Physical DNS, endpoint family and chain exits have separate policies.
+    pub fn validate_warp_exit_dns(&self) -> Result<(), ConfigError> {
+        if self.uses_ipv4_only_warp_exit() {
+            let servers =
+                if self.uses_encrypted_warp_dns() && !self.warp_dns.bootstrap_ips.is_empty() {
+                    &self.warp_dns.bootstrap_ips
+                } else {
+                    &self.dns_servers
+                };
+            if !servers.iter().any(IpAddr::is_ipv4) {
+                return Err(ConfigError::WarpDnsRequiresIpv4);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<(), ConfigError> {
+        if let Some(region) = &self.exit_region {
+            region.validate()?;
+            if region.enabled && (self.chain_enabled() || self.vpn_gate.enabled) {
+                return Err(ConfigError::InvalidExitRegion);
+            }
+        }
         let trimmed_name = self.name.trim();
         if trimmed_name.is_empty() || trimmed_name.chars().count() > 64 {
             return Err(ConfigError::InvalidProfileName);
@@ -768,12 +849,6 @@ impl Profile {
                 gate.enabled = chain.enabled;
                 gate.validate()
                     .map_err(|_| ConfigError::InvalidVpnGateSelection)?;
-            }
-            if chain.source == crate::chain_exit::ChainSource::VpnGate
-                && chain.enabled
-                && self.vpn_gate.selection.is_none()
-            {
-                return Err(ConfigError::InvalidVpnGateSelection);
             }
         } else {
             self.vpn_gate
@@ -851,6 +926,7 @@ impl Profile {
         self.proxy.validate()?;
         if self.proxy.dns_mode == ProxyDnsMode::EdgeResolved
             && self.data_plane != DataPlaneMode::L4Proxy
+            && self.active_region().is_none()
             && !self
                 .custom_chain()
                 .is_some_and(|c| c.enabled && c.source.is_proxy())
@@ -890,6 +966,7 @@ impl Profile {
         self.dns_mode = DnsMode::Tunnel;
         self.dns_servers = default_dns_servers();
         self.warp_dns = WarpDnsSettings::default();
+        self.warp_ipv4_only = false;
         self.allow_lan = true;
         self.disable_quic = false;
         self.split_exclusions.clear();
@@ -900,6 +977,7 @@ impl Profile {
         self.direct_dns = DirectDnsSettings::default();
         self.vpn_gate = crate::vpngate::VpnGateSettings::default();
         self.chain_exit = None;
+        self.exit_region = None;
     }
 
     pub fn has_domain_direct_rules(&self) -> bool {
@@ -916,7 +994,6 @@ impl Profile {
         self.routing = self.routing.normalized()?;
         self.geo_direct_countries = normalize_geo_direct_countries(&self.geo_direct_countries)?;
         self.bypass_domains = normalize_bypass_domains(&self.bypass_domains)?;
-        self.routing.normalized()?;
         let mut seen = HashSet::new();
         self.split_exclusions = self
             .split_exclusions
@@ -948,6 +1025,16 @@ pub struct FrontendSettings {
 }
 
 impl FrontendSettings {
+    pub const fn operating_mode(self) -> OperatingMode {
+        if self.tunnel {
+            OperatingMode::Vpn
+        } else if self.http && !self.socks5 {
+            OperatingMode::HttpProxy
+        } else {
+            OperatingMode::Socks5
+        }
+    }
+
     pub const fn windows_default() -> Self {
         Self {
             tunnel: true,
@@ -1011,6 +1098,20 @@ fn invalid_direct_dns_bootstrap(address: IpAddr) -> bool {
         }
     }
 }
+
+/// The OS policy compiler and its privileged validator share these exact
+/// boundaries. Keep the hot address predicate below allocation-free.
+pub const LAN_BYPASS_NETWORKS: [&str; 6] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// Cap expansion when a broad block has many narrow direct exceptions.
+pub const MAX_LAN_BLOCKS: usize = 2 * MAX_ROUTING_RULES_PER_KIND;
 
 /// The private and link-local ranges excluded by the Allow LAN setting.
 /// IPv4-mapped IPv6 addresses follow the corresponding IPv4 policy.
@@ -1694,6 +1795,8 @@ fn valid_dns_name(value: &str) -> bool {
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
+    #[error("invalid Zero Trust private network or incompatible session settings")]
+    InvalidPrivateNetwork,
     #[error("connection scenarios are invalid")]
     InvalidScenarios,
     #[error("endpoint presets require custom endpoint selection")]
@@ -1726,6 +1829,8 @@ pub enum ConfigError {
     ChainExitCapabilityRequired,
     #[error("VPN Gate requires a valid pinned server selection")]
     InvalidVpnGateSelection,
+    #[error("invalid WARP exit region or conflicting chain")]
+    InvalidExitRegion,
     #[error("edge-resolved proxy DNS requires the L4 data plane")]
     EdgeDnsRequiresL4,
     #[error("profile name must contain 1 to 64 visible characters")]
@@ -1742,6 +1847,8 @@ pub enum ConfigError {
     InvalidMasqueConnections(u8),
     #[error("at least one DNS server is required")]
     MissingDnsServer,
+    #[error("IPv4-only WARP requires an IPv4 DNS server or bootstrap address")]
+    WarpDnsRequiresIpv4,
     #[error("no more than {MAX_DNS_SERVERS} DNS servers are allowed, got {0}")]
     TooManyDnsServers(usize),
     #[error("duplicate DNS server")]
@@ -1903,6 +2010,7 @@ impl ConfigError {
             Self::TooManyWarpDnsBootstrapIps(_) => Some("WARP_DNS_BOOTSTRAP_TOO_MANY"),
             Self::DuplicateWarpDnsBootstrapIp => Some("WARP_DNS_BOOTSTRAP_DUPLICATE"),
             Self::InvalidWarpDnsBootstrapIp => Some("WARP_DNS_BOOTSTRAP_INVALID"),
+            Self::WarpDnsRequiresIpv4 => Some("WARP_DNS_IPV4_REQUIRED"),
             Self::InvalidWarpDnsDohPath => Some("WARP_DNS_DOH_PATH_INVALID"),
             Self::WarpDnsDotPathForbidden => Some("WARP_DNS_DOT_PATH_FORBIDDEN"),
             _ => None,

@@ -71,6 +71,7 @@
 
 - **Performans** — otomatik HTTP/2 geri dönüşlü HTTP/3 üzerinde çalışan bir Rust MASQUE motoru, Android ve Linux'ta toplu UDP G/Ç ve UDP bölümleme boşaltması (Linux/Android GSO, Windows gönderme boşaltması), Windows ve Android'de daha büyük UDP gönderme ve alma arabellekleri ve BBRv2 ile deneysel BBRv3 dahil seçilebilir tıkanıklık kontrolü.
 - **VPN ve yerel proxy'ler** — sistem VPN'i (TUN), SOCKS5 ve HTTP proxy tek bir WARP bağlantısını paylaşır ve birlikte çalışabilir.
+- **[WARP çıkış bölgesi](docs/WARP_EXIT_REGION.md)** — WARP'ın çıkış yaptığı ülkeyi seçin. Trafik doğrudan Cloudflare WARP üzerinde kalır: geçici sunucular (yerleşik IPv6, Proton VPN veya VPN Gate) yalnızca bağlantıyı kurar ve ardından kapanır; zincir proxy'den farklı olarak trafiğinizi hiçbir üçüncü taraf aktarmaz. Trafik, bağlantı ağınıza geri taşınınca başlar. Usque sonra çıkış ülkesini denetler, farklıysa başka bir sunucuyla yeniden bağlanır. **Ana sayfa**da çıkış konumunu seçerek hızla değiştirin ya da **Proxy** bölümünde veya bir senaryoda ayarlayın. Geçici sunucuyu elle seçerseniz bağlantı sırasında ölçülen sunucu bölgesi gösterilir.
 - **Zincir proxy** — WARP çıkışını OpenVPN, WireGuard, Proton VPN, VPN Gate, HTTP veya SOCKS5 üzerinden yapın.
 - **Yönlendirme ve reklam engelleme** — alan adları ve CIDR'ler için DIRECT / REJECT / PROXY kuralları, reklam (Ads) kuralları ve ülke tabanlı doğrudan yönlendirme.
 - **Şifreli DNS** — WARP çıkışı ve doğrudan kural sorguları için DoH veya DoT.
@@ -144,7 +145,7 @@ flowchart LR
 
 ## İndirme
 
-**v0.4.0** sürümü macOS'ta sistem genelinde VPN (TUN) desteğini açar, WARP uç nokta abonelikleri ve `config.json` içe/dışa aktarma ekler, Android uygulama başına VPN ve aranabilir yönlendirme listelerini (tür başına 4.096 kurala kadar) genişletir, VPN Gate UDP düğümleri ile tünel testi sıralaması ekler ve yükleme aktarım hızını artırır. Kurulu bir sürüm için sürüm notlarını ve ilgili etiketteki belgeleri takip edin.
+**v0.4.1** — WARP çıkış bölgesini seçin, Proton VPN sunucularını şehre göre inceleyin veya VPN Gate’in seçtiğiniz ülkede bir sunucu bulmasını sağlayın. Windows’ta uygulama bazında yönlendirme eklendi. Güncellemeden önce verilerinizi ve kimlik bilgilerinizi yedekleyin. Eski sürümler yeni ayarları okuyamaz.
 
 | Platform | Minimum sistem | Paket |
 | --- | --- | --- |
@@ -166,6 +167,8 @@ Windows x64, **x86-64-v2** destekleyen bir CPU gerektirir; ARM64 Windows yerel A
 - **Linux:** ilk AppImage VPN kurulumu yönetici yetkilendirmesiyle bir arka plan servisi kurar ve kimlik bilgileri kilidi açılmış bir Secret Service anahtarlığı gerektirir. [Linux masaüstü kılavuzu](docs/LINUX_DESKTOP.md) GNOME/KDE, X11/Wayland, kurtarma ve test edilen kapsamı ele alır.
 - **Güncellemeler** indirmeden önce onay gerektirir ve platform yükleyicisini kullanır; katılımsız kurulum yoktur.
 - [Kurulum ve kaldırma](docs/INSTALLATION.md) yükseltmeleri, kaldırmayı, kurtarmayı ve Android geliştirici doğrulamasını kapsar; [Kod imzalama](docs/CODE_SIGNING.md) resmi kimlikleri listeler.
+
+**[iOS için Usque](https://github.com/huangyebiaoke/usque-ios)** sürümünün bakımını topluluk üyesi @huangyebiaoke bağımsız olarak yürütür. Kurulumdan önce IPA dosyasını kendiniz imzalamanız gerekir. Derleme ve imzalama adımları için bağlantıdaki depoya bakın.
 
 ## Hızlı başlangıç
 
@@ -220,6 +223,7 @@ VPN/TUN (Windows, Linux, Android ve arka plan servisi kurulduktan sonra macOS'ta
 - **Masaüstü (Windows, Linux, macOS):** Windows; durum rozetli sistem tepsisi ve sanal ağ bağdaştırıcısı/sistem proxy'si anahtarları, arka plan bildirimleri (5 saniyeden uzun yeniden bağlanma, bağlantı hatası ve bildirilen bir kesinti sonrası kurtarma), tek örnek etkinleştirme, başlangıçta çalıştırma, tepsiye kapatma, pencere konumunu hatırlama ve kısayollar (**Ctrl+1–4** sayfalar, **Ctrl+S** değişiklikleri uygula, **F5** VPN Gate veya tanılamayı yenile; bkz. [tepsi ve klavye kontrolleri](docs/INSTALLATION.md#tray-and-keyboard-controls)) sunar. Linux, GNOME/KDE/Cinnamon/DDE entegrasyonunu ve systemd arka plan servisini destekler; macOS pencere boyutunu ve konumunu korur ve yerel menü çubuğuyla çalışır.
 - **Android:** Hızlı Ayarlar kutucuğu, başlatıcı kısayolları, önyükleme kurtarma ve TV gezinmesi.
 - **Android uygulama başına proxy** hesaplar genelinde tüm uygulamaya uygulanır. **Tüm uygulamalar VPN kullanır**, **Yalnızca seçilen uygulamaları proxy'le** (yeni kurulan uygulamalar seçilmelidir) veya **Seçilen uygulamaları hariç tut** (seçilen uygulamalar Usque'nin DNS, reklam (Ads) veya yönlendirme kuralları olmadan doğrudan bağlanır; yeni kurulanlar dahil diğer tüm uygulamalar VPN'i kullanır) seçeneklerinden birini seçin. Her mod kendi uygulama listesini korur. Android **VPN'si olmayan bağlantıları engelle** açıkken VPN dışındaki uygulamalar tüneli atlamak yerine engellenir.
+- [Windows uygulama başına proxy](docs/DESKTOP_PER_APP.md) ile yalnızca geçerli VPN oturumunda belirli masaüstü programlarına doğrudan bağlantı izni verebilirsiniz. Listede olmayan programlar tüneli kullanmaya devam eder. Kill Switch açıkken bile doğrudan bağlandığınız siteler normal genel IP adresinizi görebilir. Çift yığınlı CONNECT-IP tüneli, tünel üzerinden DNS ve Kill Switch gerekir. Windows’ta IPv4 ve IPv6 yönlendirme ilkeleri etkin olmalıdır. Listeyi kaydetmek tek başına yönlendirmeyi değiştirmez.
 - **Her yerde:** açık ve koyu temalarla yirmi bir dil.
 
 ## Gizlilik ve güvenlik
@@ -244,6 +248,10 @@ VPN/TUN (Windows, Linux, Android ve arka plan servisi kurulduktan sonra macOS'ta
 ### Deneysel ve desteklenmeyenler
 
 [Zero Trust kaydı](docs/ZERO_TRUST_EXPERIMENTAL.md) deneyseldir. MASQUE İnternet tüneli için bir kuruluş kimliği kullanır ve tam Cloudflare One™ İstemci uyumluluğu sağlamaz. iOS, mağaza dağıtımı ve genel bir CLI bu sürümün kapsamı dışındadır.
+
+Zero Trust hesapları, gelişmiş ağ ayarlarında giden bağlantılar için özel CIDR ve alan adına göre DNS kullanabilir. Gelen WARP-to-WARP bağlantıları varsayılan olarak kapalıdır. Her alıcı cihazda seçili hesap için ayrıca açılabilir.
+
+Masaüstünde Ayarlar → [Cloudflare Tunnel](docs/CLOUDFLARE_TUNNEL.md) bölümünden özel ağ veya web sitesi paylaşımını yapılandırabilirsiniz. Paylaşım varsayılan olarak kapalıdır ve uygulamadan çıkınca durur. İlk kez başlatmadan önce aynı sayfada **İmzalı bağlayıcıyı indir** seçeneğini kullanın.
 
 ### macOS
 
@@ -301,6 +309,7 @@ Kurulum ve pratik eğitimler için [Wiki](https://github.com/GeorgeXie2333/usque
 | WARP tüneli üzerinden Proton VPN'e bağlanma | [MASQUE üzerinden WireGuard eğitimi](https://github.com/GeorgeXie2333/usque-app/wiki/Proton-VPN-over-MASQUE) |
 | Yerel kalite kontrollerini anlama | [Network Doctor](docs/network-doctor.md) |
 | Değişiklikleri güvenle derleme ve test etme | [Katkıda Bulunma](CONTRIBUTING.md) |
+| Codex veya Claude Code ile geliştirmeye katkıda bulunma | [Usque App geliştirme becerileri](plugins/usque-app/README.md) |
 | Gerçekleştirim ve doğrulama durumunu anlama | [Gerçekleştirim durumu](docs/IMPLEMENTATION.md) |
 | Resmi bir sürümü sürdürme | [Sürüm süreci](docs/RELEASE.md) |
 

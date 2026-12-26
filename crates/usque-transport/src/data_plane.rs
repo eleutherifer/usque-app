@@ -1,5 +1,6 @@
 //! Backend-neutral runtime and TUN I/O. Platform lifecycle code owns this
 //! boundary without learning CONNECT-IP or L4 implementation details.
+use crate::gate_selection::{CountrySelection, GateSelection};
 use crate::geo_direct::GeoDirectPolicy;
 use crate::h2::{MasqueTlsIdentity, TransportError};
 use crate::l4::{L4Runtime, L4TunIo};
@@ -18,7 +19,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use usque_core::vpngate::{
-    FinalNetworkParameters, GateFailure, GateStatus, PreparedProfile, ServerSummary,
+    FinalNetworkParameters, GateFailure, GateFailureSource, GateStage, GateStatus, PreparedProfile,
+    ServerSummary,
 };
 use usque_core::{DataPlaneMode, L4Snapshot, Profile, TransportFailure};
 
@@ -47,11 +49,17 @@ pub struct PreparedTrafficPolicyUpdate {
 #[derive(Default)]
 pub struct VpnGateStart {
     pub continuous: bool,
-    pub selected: Option<(ServerSummary, PreparedProfile)>,
+    /// The chosen exit already worked in this connection, so a continuous
+    /// start keeps dialing it. A new connection reports failure instead.
+    pub recovering: bool,
+    pub selected: Option<GateSelection>,
     pub status: Option<watch::Sender<GateStatus>>,
     /// Cancels startup only; the established OpenVPN worker owns its lifetime.
     pub cancellation: CancellationToken,
     pub deadline: Option<Instant>,
+    /// Receives WARP exit region progress for this connection, from its first
+    /// round through later recovery rounds.
+    pub region: Option<crate::RegionSink>,
 }
 pub type ChainExitStart = VpnGateStart;
 struct StartupContext {
@@ -60,6 +68,11 @@ struct StartupContext {
     deadline: Option<Instant>,
 }
 
+type DialedGate = (
+    crate::vpngate::GateDriver,
+    crate::netstack::ManagedTunnelRuntime,
+    FinalNetworkParameters,
+);
 struct GateRuntime {
     frontend: GateFrontend,
     driver: ExitDriver,
@@ -239,6 +252,24 @@ impl GateFrontend {
 }
 
 impl DataPlaneRuntime {
+    /// Keep a reference to this connection's live routing and ad snapshots.
+    /// A separately reconstructed policy could outlive a settings change.
+    #[cfg(windows)]
+    pub fn application_policy(&self, profile: &Profile) -> Option<Arc<GeoDirectPolicy>> {
+        if self.stopped
+            || self.final_blocked
+            || self.prebound_frontends.is_some()
+            || self.pending_frontends.is_some()
+            || self.gate.is_some()
+            || !profile.kill_switch
+        {
+            return None;
+        }
+        let policy = self.ads_policy();
+        crate::direct_gateway::restricted::supports_ingress(profile, policy)
+            .then(|| Arc::new(policy.clone()))
+    }
+
     fn ads_policy(&self) -> &GeoDirectPolicy {
         if let Some(gate) = &self.gate {
             gate.frontend.ads_policy()
@@ -380,6 +411,7 @@ impl DataPlaneRuntime {
         policy: Arc<GeoDirectPolicy>,
         telemetry: crate::ConnectionTelemetry,
     ) -> Result<Self, TransportError> {
+        validate_private_policy(profile, &identity, &policy)?;
         policy.start_ads_watcher();
         if profile.chain_enabled() {
             // Every caller must supply a validated pinned profile explicitly.
@@ -450,14 +482,14 @@ impl DataPlaneRuntime {
         policy: Arc<GeoDirectPolicy>,
         context: StartupContext,
     ) -> Result<Self, TransportError> {
-        let startup = Self::start_with_geo_policy_and_telemetry(
+        let startup = Box::pin(Self::start_with_geo_policy_and_telemetry(
             profile,
             identity,
             protector,
             refresher,
             policy,
             context.telemetry.clone(),
-        );
+        ));
         tokio::pin!(startup);
         let failure = tokio::select! {
             biased;
@@ -486,16 +518,22 @@ impl DataPlaneRuntime {
         gate: VpnGateStart,
         telemetry: crate::ConnectionTelemetry,
     ) -> Result<Self, TransportError> {
+        validate_private_policy(profile, &identity, &policy)?;
         policy.start_ads_watcher();
         let VpnGateStart {
             continuous,
+            recovering,
             selected,
             status,
             cancellation,
             deadline,
+            region,
         } = gate;
         if continuous {
             telemetry.enable_continuous_connection();
+        }
+        if let Some(region) = region {
+            telemetry.attach_region_sink(region);
         }
         let overall_deadline = deadline
             .unwrap_or_else(|| Instant::now() + usque_core::endpoint_connection_budget(profile));
@@ -519,14 +557,15 @@ impl DataPlaneRuntime {
         let selected = selected.ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
         if let Some(status) = &status {
             status.send_replace(GateStatus {
-                stage: usque_core::vpngate::GateStage::ConnectingWarp,
-                current_server: Some(selected.0.clone()),
-                current_profile: selected.1.summary.clone(),
-                ..Default::default()
+                stage: GateStage::ConnectingWarp,
+                warp_stage: Some("connecting".into()),
+                ..GateSelection::pending_status(Some(&selected))
             });
         }
         let mut underlay_profile = profile.clone();
         underlay_profile.disable_chain();
+        // A chain selects its own exit. Its carrier may need IPv6 to reach it.
+        underlay_profile.warp_ipv4_only = false;
         if underlay_profile.proxy.dns_mode == usque_core::ProxyDnsMode::EdgeResolved {
             underlay_profile.proxy.dns_mode = usque_core::ProxyDnsMode::Remote;
         }
@@ -550,16 +589,30 @@ impl DataPlaneRuntime {
                 deadline: (!continuous).then_some(underlay_deadline),
             },
         )
-        .await?;
+        .await
+        .inspect_err(|error| {
+            if !cancellation.is_cancelled() {
+                let source = match error {
+                    TransportError::Netstack(_)
+                    | TransportError::UnsupportedOperatingMode
+                    | TransportError::SocketProtection(_) => GateFailureSource::Local,
+                    _ => GateFailureSource::Warp,
+                };
+                report_startup_failure(status.as_ref(), source);
+            }
+        })?;
         runtime.quiesce_final();
-        runtime.transition_status.current_server = Some(selected.0.clone());
-        runtime.transition_status.current_profile = selected.1.summary.clone();
-        if continuous
-            && !matches!(
-                selected.1.custom.as_deref(),
-                Some(usque_core::chain_exit::ValidatedProfile::Proxy(_))
-            )
-        {
+        // A cold L4 start validates the original TUN policy and creates its
+        // bridge. Only the final exit owns TUN now. As on a hot exit change,
+        // join the unused bridge and release its stack and packet reservations.
+        if let RuntimeInner::L4(underlay) = &mut runtime.inner {
+            underlay.suspend_frontends().await;
+        }
+        let pending = GateSelection::pending_status(Some(&selected));
+        runtime.transition_status.current_server = pending.current_server;
+        runtime.transition_status.current_profile = pending.current_profile;
+        runtime.transition_status.current_node = None;
+        if continuous && !selected.is_proxy() {
             let pending_profile = final_profile(
                 profile,
                 &FinalNetworkParameters {
@@ -573,22 +626,24 @@ impl DataPlaneRuntime {
                 RuntimeInner::ConnectIp(inner) => inner.proxy_services(&pending_profile),
                 RuntimeInner::L4(inner) => inner.proxy_services(),
             };
-            runtime.prebound_frontends = Some(crate::masque_runtime::PendingFrontends::start(
-                &pending_profile,
-                services,
-            )?);
+            runtime.prebound_frontends = Some(
+                crate::masque_runtime::PendingFrontends::start(&pending_profile, services)
+                    .inspect_err(|_| {
+                        report_startup_failure(status.as_ref(), GateFailureSource::Local)
+                    })?,
+            );
         }
         loop {
             if continuous
-                && !matches!(
-                    selected.1.custom.as_deref(),
-                    Some(usque_core::chain_exit::ValidatedProfile::Proxy(_))
-                )
+                && !selected.is_proxy()
                 && let Err(error) = runtime
                     .underlay_monitor()
                     .wait_until_ready(&cancellation)
                     .await
             {
+                if !cancellation.is_cancelled() {
+                    report_startup_failure(status.as_ref(), GateFailureSource::Warp);
+                }
                 runtime.shutdown().await;
                 return Err(error);
             }
@@ -600,6 +655,7 @@ impl DataPlaneRuntime {
                 overall_deadline
             };
             runtime.activation_deadline = Some(deadline);
+            let round_started = Instant::now();
             match runtime
                 .install_gate(
                     profile,
@@ -607,10 +663,12 @@ impl DataPlaneRuntime {
                     policy.clone(),
                     VpnGateStart {
                         continuous,
+                        recovering,
                         selected: Some(selected.clone()),
                         status: status.clone(),
                         cancellation: cancellation.clone(),
                         deadline: Some(deadline),
+                        region: None,
                     },
                 )
                 .await
@@ -625,10 +683,19 @@ impl DataPlaneRuntime {
                         && failure.action() != usque_core::FailureAction::Stop
                         && failure.code != usque_core::TransportFailureCode::EndpointPinMismatch
                     {
+                        if let Some(status) = &status {
+                            let health = runtime.underlay_monitor().health();
+                            status.send_modify(|s| {
+                                crate::vpngate::node_progress(s, &health, GateStage::Reconnecting)
+                            });
+                        }
                         tokio::select! {
                             biased;
                             _ = cancellation.cancelled() => { runtime.shutdown().await; return Err(TransportError::TunnelClosed); },
-                            _ = tokio::time::sleep(usque_core::recovery::RETRY_INTERVAL) => {},
+                            _ = tokio::time::sleep_until(
+                                (round_started + selected.retry_interval())
+                                    .max(Instant::now() + usque_core::recovery::RETRY_INTERVAL),
+                            ) => {},
                         }
                         continue;
                     }
@@ -639,6 +706,7 @@ impl DataPlaneRuntime {
                     if let Some(status) = &status {
                         runtime.transition_status = status.borrow().clone();
                     }
+                    runtime.record_install_error(&error);
                     runtime.fail_gate(reason).await;
                     if let Some(status) = &status {
                         status.send_replace(runtime.gate_status());
@@ -653,6 +721,7 @@ impl DataPlaneRuntime {
     pub fn headless_profile(profile: &Profile) -> Profile {
         let mut headless = profile.clone();
         headless.disable_chain();
+        headless.exit_region = None;
         headless.disable_quic = false;
         headless.frontends = usque_core::FrontendSettings {
             tunnel: false,
@@ -680,13 +749,42 @@ impl DataPlaneRuntime {
     ) -> Result<(), TransportError> {
         let VpnGateStart {
             continuous,
+            recovering,
             selected,
             status,
             cancellation,
             deadline,
+            region: _,
         } = gate;
-        let selected = selected.ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
-        let (server, prepared) = selected;
+        let connection_deadline =
+            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
+        let (server, prepared) = match selected {
+            Some(GateSelection::Fixed(node)) => *node,
+            Some(GateSelection::Country(country)) => {
+                if profile.custom_chain().is_some()
+                    || profile.vpn_gate.country.as_ref() != Some(&country.target.country)
+                    || profile.data_plane != country.target.data_plane
+                {
+                    return Err(TransportError::VpnGate(GateFailure::Configuration));
+                }
+                let status = status.unwrap_or_else(|| watch::channel(GateStatus::default()).0);
+                let (server, prepared, (driver, tunnel, network)) = self
+                    .dial_country_node(&country, &status, &cancellation, connection_deadline)
+                    .await?;
+                return self
+                    .admit_gate(
+                        profile,
+                        protector,
+                        policy,
+                        Some(status),
+                        &cancellation,
+                        (server, prepared),
+                        (driver, tunnel, network),
+                    )
+                    .await;
+            }
+            None => return Err(TransportError::VpnGate(GateFailure::Configuration)),
+        };
         let matches = if let Some(chain) = profile.custom_chain() {
             prepared.summary.as_ref().is_some_and(|summary| {
                 Some(summary.id) == chain.profile_id
@@ -710,46 +808,49 @@ impl DataPlaneRuntime {
         if !matches {
             return Err(TransportError::VpnGate(GateFailure::Configuration));
         }
-        let proton_source = prepared.summary.as_ref().is_some_and(|summary| {
-            summary.source == usque_core::chain_exit::ChainSource::ProtonVpn
-        });
-        if proton_source
-            && (!cfg!(feature = "wireguard")
-                || !matches!(
-                    prepared.custom.as_deref(),
-                    Some(usque_core::chain_exit::ValidatedProfile::WireGuard(_))
-                ))
-            || proton_source != prepared.proton.is_some()
-            || !proton_source && prepared.proton_persistence.is_some()
-        {
-            return Err(TransportError::VpnGate(GateFailure::Configuration));
+        crate::vpngate::GateDriver::validate_provider(&prepared)?;
+        if let Some(status) = &status {
+            let health = self.underlay_monitor().health();
+            status.send_modify(|s| {
+                crate::vpngate::node_progress(s, &health, GateStage::ConnectingServer)
+            });
         }
+        let warp = self.warp_internal_network();
+        let telemetry = self.underlay_monitor().network_quality_telemetry();
         if let Some(usque_core::chain_exit::ValidatedProfile::Proxy(config)) =
             prepared.custom.as_deref()
         {
-            let mut network = self.warp_network.clone();
-            network.mtu = profile.mtu;
-            if !config.dns_servers.is_empty() {
-                network.dns_servers = config.dns_servers.clone();
-            }
-            let effective = proxy_exit_profile(profile, &network, config);
-            let mut frontend = L4Runtime::start_proxy(
-                &effective,
-                &prepared,
-                self.warp_internal_network(),
-                self.underlay_monitor().network_quality_telemetry(),
-                (
-                    network.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
-                    network.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED),
-                ),
-                protector,
-                policy,
-                status,
-                &cancellation,
-                deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180)),
-                continuous,
-            )
-            .await?;
+            let network = proxy_exit_network(profile, &self.warp_network, config);
+            let start = || {
+                L4Runtime::start_proxy(
+                    profile,
+                    &prepared,
+                    warp.clone(),
+                    telemetry.clone(),
+                    &network,
+                    protector.clone(),
+                    policy.clone(),
+                    status.clone(),
+                    &cancellation,
+                    connection_deadline,
+                    continuous.then_some(recovering),
+                )
+            };
+            // A continuous proxy serves its listeners before WARP is ready and
+            // checks the server itself.
+            let mut frontend = if continuous {
+                start().await?
+            } else {
+                crate::gate_selection::dial_fixed(
+                    recovering,
+                    status.as_ref(),
+                    warp.health(),
+                    &cancellation,
+                    connection_deadline,
+                    start,
+                )
+                .await?
+            };
             if cancellation.is_cancelled() {
                 frontend.shutdown().await;
                 return Err(TransportError::TunnelClosed);
@@ -761,7 +862,7 @@ impl DataPlaneRuntime {
                 .ok_or(TransportError::VpnGate(GateFailure::Configuration))?;
             driver.status.send_modify(|s| {
                 s.network = Some(network.clone());
-                s.dns_unavailable = network.dns_servers.is_empty();
+                s.dns_unavailable = network.dns_servers.is_empty() && !config.uses_doh(profile);
             });
             self.gate = Some(Box::new(GateRuntime {
                 frontend: GateFrontend::Stream(Box::new(frontend)),
@@ -772,96 +873,107 @@ impl DataPlaneRuntime {
             self.final_blocked = false;
             return Ok(());
         }
-        let connection_deadline =
-            deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
-        #[cfg(feature = "wireguard")]
-        let mut prepared = prepared;
-        #[cfg(feature = "wireguard")]
-        let mut proton_attempt = 0;
-        #[cfg(feature = "wireguard")]
-        let saved_proton = prepared.clone();
-        #[cfg_attr(not(feature = "wireguard"), allow(clippy::never_loop))]
-        let (mut driver, tunnel, mut network) = loop {
-            #[cfg(feature = "wireguard")]
-            let lease = if proton_source {
-                prepared = saved_proton.clone();
-                let refresh_cancel = cancellation.child_token();
-                let refresh = crate::proton_vpn::renew::prepare(
-                    &mut prepared,
-                    self.warp_internal_network(),
-                    &refresh_cancel,
-                );
-                tokio::pin!(refresh);
-                let (_, lease) = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => {
-                        refresh_cancel.cancel(); let _ = refresh.await;
-                        return Err(TransportError::TunnelClosed);
-                    }
-                    _ = tokio::time::sleep_until(connection_deadline) => {
-                        refresh_cancel.cancel(); let _ = refresh.await;
-                        return Err(TransportError::VpnGate(GateFailure::Proton(usque_core::proton_vpn::ConnectionFailure::new(usque_core::proton_vpn::FailureKind::Transport))));
-                    }
-                    result = &mut refresh => result.map_err(TransportError::VpnGate)?,
+        let (prepared, dialed) = crate::gate_selection::dial_fixed(
+            recovering,
+            status.as_ref(),
+            warp.health(),
+            &cancellation,
+            connection_deadline,
+            || {
+                let mut prepared = prepared.clone();
+                let warp = warp.clone();
+                let telemetry = telemetry.clone();
+                let purpose = crate::vpngate::GatePurpose::Chain(status.clone());
+                let cancellation = &cancellation;
+                async move {
+                    let dialed = crate::vpngate::GateDriver::start(
+                        &mut prepared,
+                        warp,
+                        telemetry,
+                        purpose,
+                        cancellation,
+                        connection_deadline,
+                    )
+                    .await?;
+                    Ok((prepared, dialed))
+                }
+            },
+        )
+        .await?;
+        self.admit_gate(
+            profile,
+            protector,
+            policy,
+            status,
+            &cancellation,
+            (server, prepared),
+            dialed,
+        )
+        .await
+    }
+
+    async fn dial_country_node(
+        &self,
+        country: &CountrySelection,
+        status: &watch::Sender<GateStatus>,
+        cancellation: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<(ServerSummary, PreparedProfile, DialedGate), TransportError> {
+        let warp = self.warp_internal_network();
+        let telemetry = self.underlay_monitor().network_quality_telemetry();
+        // Every directory request stays inside WARP, like the nodes.
+        let mut round = usque_core::vpngate::country::CountryRound::new(
+            country.target.clone(),
+            country.store.clone(),
+            Arc::new(warp.clone()),
+        );
+        crate::gate_selection::dial_country(
+            &mut round,
+            &country.target,
+            status,
+            warp.health(),
+            cancellation,
+            deadline,
+            |server, prepared| {
+                let warp = warp.clone();
+                let telemetry = telemetry.clone();
+                let node = crate::vpngate::CountryNode {
+                    server,
+                    history: country.target.history.clone(),
                 };
-                Some(lease)
-            } else {
-                None
-            };
-            #[cfg(feature = "wireguard")]
-            let result = if let Some(lease) = lease {
-                crate::vpngate::GateDriver::start_proton(
-                    &prepared,
-                    self.warp_internal_network(),
-                    self.underlay_monitor().network_quality_telemetry(),
-                    status.clone(),
-                    &cancellation,
-                    connection_deadline,
-                    lease,
-                )
-                .await
-            } else {
-                crate::vpngate::GateDriver::start(
-                    &prepared,
-                    self.warp_internal_network(),
-                    self.underlay_monitor().network_quality_telemetry(),
-                    status.clone(),
-                    &cancellation,
-                    connection_deadline,
-                )
-                .await
-            };
-            #[cfg(not(feature = "wireguard"))]
-            let result = crate::vpngate::GateDriver::start(
-                &prepared,
-                self.warp_internal_network(),
-                self.underlay_monitor().network_quality_telemetry(),
-                status.clone(),
-                &cancellation,
-                connection_deadline,
-            )
-            .await;
-            #[cfg(feature = "wireguard")]
-            if proton_source
-                && proton_attempt == 0
-                && matches!(
-                    result,
-                    Err(TransportError::VpnGate(GateFailure::Proton(
-                        usque_core::proton_vpn::ConnectionFailure {
-                            kind: usque_core::proton_vpn::FailureKind::Reconnect,
-                            ..
-                        }
-                    )))
-                )
-            {
-                // start_proton awaits both native and credential workers before
-                // returning. The retry uses the new atomic encrypted tunnel key
-                // and the same absolute deadline, never an overlapping session.
-                proton_attempt += 1;
-                continue;
-            }
-            break result?;
-        };
+                async move {
+                    crate::vpngate::GateDriver::start_node(
+                        &prepared,
+                        node,
+                        warp,
+                        telemetry,
+                        status.clone(),
+                        cancellation,
+                        deadline,
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+    }
+
+    /// Builds the final session on a connected exit. The caller has already
+    /// checked that the exit is the one the profile asks for.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one handoff owns the exit, its status and both platform policies"
+    )]
+    async fn admit_gate(
+        &mut self,
+        profile: &Profile,
+        protector: Arc<dyn SocketProtector>,
+        policy: Arc<GeoDirectPolicy>,
+        status: Option<watch::Sender<GateStatus>>,
+        cancellation: &CancellationToken,
+        (server, prepared): (ServerSummary, PreparedProfile),
+        (mut driver, tunnel, mut network): DialedGate,
+    ) -> Result<(), TransportError> {
         network.mtu = final_mtu(profile, network.mtu);
         filter_final_dns(
             &mut network,
@@ -923,7 +1035,7 @@ impl DataPlaneRuntime {
     pub async fn replace_gate(
         &mut self,
         profile: &Profile,
-        selected: Option<(ServerSummary, PreparedProfile)>,
+        selected: Option<GateSelection>,
         policy: Arc<GeoDirectPolicy>,
         status: watch::Sender<GateStatus>,
         cancellation: &CancellationToken,
@@ -945,7 +1057,7 @@ impl DataPlaneRuntime {
     pub async fn replace_gate_before(
         &mut self,
         profile: &Profile,
-        selected: Option<(ServerSummary, PreparedProfile)>,
+        selected: Option<GateSelection>,
         policy: Arc<GeoDirectPolicy>,
         status: watch::Sender<GateStatus>,
         cancellation: &CancellationToken,
@@ -970,14 +1082,13 @@ impl DataPlaneRuntime {
             RuntimeInner::ConnectIp(runtime) => runtime.suspend_frontends().await,
             RuntimeInner::L4(runtime) => runtime.suspend_frontends().await,
         }
-        self.transition_status = GateStatus {
-            stage: usque_core::vpngate::GateStage::ConnectingServer,
-            current_server: selected.as_ref().map(|(server, _)| server.clone()),
-            current_profile: selected
-                .as_ref()
-                .and_then(|(_, prepared)| prepared.summary.clone()),
-            ..Default::default()
-        };
+        self.transition_status = GateSelection::pending_status(selected.as_ref());
+        let health = self.underlay_monitor().health();
+        crate::vpngate::node_progress(
+            &mut self.transition_status,
+            &health,
+            GateStage::ConnectingServer,
+        );
         status.send_replace(self.transition_status.clone());
         let result = if profile.chain_enabled() {
             match selected {
@@ -988,10 +1099,12 @@ impl DataPlaneRuntime {
                         policy,
                         VpnGateStart {
                             continuous: false,
+                            recovering: false,
                             selected: Some(selected),
                             status: Some(status.clone()),
                             cancellation: cancellation.clone(),
                             deadline: self.activation_deadline,
+                            region: None,
                         },
                     ))
                     .await
@@ -1008,21 +1121,55 @@ impl DataPlaneRuntime {
         };
         let result = result.map_err(|error| self.preserve_underlay_error(error));
         if let Err(error) = &result {
-            status.send_modify(|s| {
-                s.stage = usque_core::vpngate::GateStage::Error;
-                s.network = None;
-                s.failure = Some(match error {
-                    TransportError::VpnGate(reason) => *reason,
-                    _ => GateFailure::Transport,
-                });
-            });
             self.transition_status = status.borrow().clone();
+            self.record_install_error(error);
+            status.send_replace(self.transition_status.clone());
         }
         result
+    }
+
+    fn record_install_error(&mut self, error: &TransportError) {
+        let health = self.underlay_monitor().health();
+        let status = &mut self.transition_status;
+        status.warp_stage = Some(crate::vpngate::warp_stage(&health).into());
+        let (reason, source) = match error {
+            TransportError::UnderlayFailure(_) => {
+                (GateFailure::Transport, Some(GateFailureSource::Warp))
+            }
+            TransportError::VpnGate(
+                reason @ (GateFailure::Configuration | GateFailure::Cleanup),
+            ) => (*reason, Some(GateFailureSource::Local)),
+            TransportError::VpnGate(reason) => (*reason, status.failure_source_for_attempt()),
+            TransportError::SocksListener { .. }
+            | TransportError::HttpProxyListener { .. }
+            | TransportError::Netstack(_)
+            | TransportError::UnsupportedOperatingMode => {
+                (GateFailure::Transport, Some(GateFailureSource::Local))
+            }
+            _ => (GateFailure::Transport, status.failure_source),
+        };
+        status.mark_error(reason, source);
+        status.network = None;
     }
     /// Revokes all final flows synchronously without cancelling the WARP session.
     /// The closed Gate slot deliberately remains installed.
     pub fn quiesce_final(&mut self) {
+        // Platform owners can revoke admission before calling fail_gate.
+        // Snapshot the current driver once, before its cancellation can mask
+        // the original failure. Never advertise a quiesced exit as connected.
+        if !self.final_blocked && self.gate.is_some() {
+            let mut status = self.gate_status();
+            status.network = None;
+            if status.stage == GateStage::Connected {
+                status.stage = if status.warp_stage.as_deref() == Some("connected") {
+                    status.warp_stage = None;
+                    GateStage::Disabled
+                } else {
+                    GateStage::Reconnecting
+                };
+            }
+            self.transition_status = status;
+        }
         self.final_blocked = true;
         self.pending_frontends = None;
         if let Some(gate) = &mut self.gate {
@@ -1035,13 +1182,25 @@ impl DataPlaneRuntime {
             }
         }
     }
+    /// Platform setup may fail while a proxy is still connecting. The
+    /// concurrent transport stage is not evidence that either hop failed.
+    pub async fn fail_local_gate(&mut self, reason: GateFailure) {
+        self.stop_failed_gate(reason, Some(GateFailureSource::Local))
+            .await;
+    }
+
     pub async fn fail_gate(&mut self, reason: GateFailure) {
+        let source = self.gate_status().failure_source_for_attempt();
+        self.stop_failed_gate(reason, source).await;
+    }
+
+    async fn stop_failed_gate(&mut self, reason: GateFailure, source: Option<GateFailureSource>) {
         self.quiesce_final();
         // A terminal Gate failure ends the entire chain, including WARP.
         // Cancel its producers before waiting for the native worker to exit.
         self.cancel_immediately();
-        self.transition_status.stage = usque_core::vpngate::GateStage::Error;
-        self.transition_status.failure = Some(reason);
+        let source = self.transition_status.failure_source.or(source);
+        self.transition_status.mark_error(reason, source);
         self.transition_status.network = None;
         if let Some(gate) = &mut self.gate {
             gate.frontend.shutdown().await;
@@ -1085,7 +1244,7 @@ impl DataPlaneRuntime {
             }
             .await;
             if let Err(error) = result {
-                self.fail_gate(GateFailure::Transport).await;
+                self.fail_local_gate(GateFailure::Transport).await;
                 return Err(error);
             }
             self.final_blocked = false;
@@ -1121,10 +1280,29 @@ impl DataPlaneRuntime {
         self.activation_deadline = None;
         Ok(())
     }
+    /// Addresses for platform capture. The exit's capabilities remain in
+    /// gate.network and are enforced independently by the L4 bridge.
     pub fn network_parameters(&self) -> FinalNetworkParameters {
-        self.gate
-            .as_ref()
-            .map_or_else(|| self.warp_network.clone(), |gate| gate.network.clone())
+        let Some(gate) = &self.gate else {
+            return self.warp_network.clone();
+        };
+        FinalNetworkParameters {
+            ipv6: self.tun_ipv6(gate),
+            ..gate.network.clone()
+        }
+    }
+
+    fn tun_ipv6(&self, gate: &GateRuntime) -> Option<Ipv6Addr> {
+        // Desktop agents use the assignment to install IPv6 capture routes.
+        // Keep them for DIRECT rules, including rules added during a session.
+        // Android installs both routes independently of the assignment.
+        if cfg!(any(windows, target_os = "linux", target_os = "macos"))
+            && matches!(gate.driver, ExitDriver::Proxy(_))
+        {
+            self.warp_network.ipv6
+        } else {
+            gate.network.ipv6
+        }
     }
     pub fn gate_status(&self) -> GateStatus {
         let mut status = if self.final_blocked {
@@ -1145,12 +1323,10 @@ impl DataPlaneRuntime {
         };
         if status.stage != usque_core::vpngate::GateStage::Disabled {
             status.warp_stage = Some(
-                match self.underlay_monitor().health() {
-                    _ if self.stopped => "disconnected",
-                    RuntimeHealth::Connected { .. } => "connected",
-                    RuntimeHealth::Connecting { .. } => "connecting",
-                    RuntimeHealth::Reconnecting { .. } => "reconnecting",
-                    RuntimeHealth::Failed { .. } => "error",
+                if self.stopped {
+                    "disconnected"
+                } else {
+                    crate::vpngate::warp_stage(&self.underlay_monitor().health())
                 }
                 .to_owned(),
             );
@@ -1204,7 +1380,7 @@ impl DataPlaneRuntime {
     }
     pub fn assigned_ipv6(&self) -> Ipv6Addr {
         if let Some(gate) = &self.gate {
-            return gate.network.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED);
+            return self.tun_ipv6(gate).unwrap_or(Ipv6Addr::UNSPECIFIED);
         }
         match &self.inner {
             RuntimeInner::ConnectIp(r) => r.assigned_ipv6(),
@@ -1533,6 +1709,42 @@ fn validate_routing_resources(
     Ok(())
 }
 
+fn validate_private_policy(
+    profile: &Profile,
+    identity: &MasqueTlsIdentity,
+    policy: &GeoDirectPolicy,
+) -> Result<(), TransportError> {
+    if profile.active_region().is_some()
+        && (profile.chain_enabled()
+            || profile.transport != usque_core::TransportPolicy::Http3
+            || profile.data_plane != DataPlaneMode::ConnectIp
+            || profile.masque_connections != 1
+            || identity.region.is_none())
+    {
+        return Err(crate::RegionError::MissingHelper.into());
+    }
+    if *policy.private_network != profile.private_network
+        || policy.mesh_inbound != profile.mesh_inbound
+        || (profile.mesh_inbound || !profile.private_network.is_empty())
+            && (!matches!(
+                identity.provider,
+                Some(usque_core::IdentityProvider::ZeroTrust { .. })
+            ) || profile.validate_private_session().is_err())
+    {
+        return Err(TransportError::InvalidIdentity);
+    }
+    Ok(())
+}
+
+fn report_startup_failure(status: Option<&watch::Sender<GateStatus>>, source: GateFailureSource) {
+    if let Some(status) = status {
+        status.send_modify(|s| {
+            s.warp_stage = (source == GateFailureSource::Warp).then(|| "error".into());
+            s.mark_error(GateFailure::Transport, Some(source));
+        });
+    }
+}
+
 fn terminal_failure(failure: &TransportFailure) -> bool {
     !failure.retryable || failure.action() == usque_core::FailureAction::Stop
 }
@@ -1597,9 +1809,34 @@ fn final_mtu(profile: &Profile, negotiated: u16) -> u16 {
         profile.mtu.min(negotiated)
     }
 }
-fn final_profile(profile: &Profile, network: &FinalNetworkParameters) -> Profile {
+
+/// A successful CONNECT does not prove IPv6 egress. Limit tunnel traffic
+/// and its upstream DNS to IPv4, independently of platform capture routes.
+fn proxy_exit_network(
+    profile: &Profile,
+    warp: &FinalNetworkParameters,
+    config: &usque_core::chain_exit::ProxyProfile,
+) -> FinalNetworkParameters {
+    let mut network = FinalNetworkParameters {
+        ipv4: warp.ipv4,
+        ipv6: None,
+        mtu: profile.mtu,
+        // An empty selection inherits the profile's validated resolvers.
+        dns_servers: config
+            .dns_servers
+            .iter()
+            .copied()
+            .filter(IpAddr::is_ipv4)
+            .collect(),
+    };
+    filter_final_dns(&mut network, &profile.dns_servers, None);
+    network
+}
+
+pub(crate) fn final_profile(profile: &Profile, network: &FinalNetworkParameters) -> Profile {
     let mut final_profile = profile.clone();
     final_profile.warp_dns = usque_core::WarpDnsSettings::default();
+    final_profile.warp_ipv4_only = false;
     if !profile.custom_chain().is_some_and(|c| c.source.is_proxy()) {
         final_profile.data_plane = DataPlaneMode::ConnectIp;
     }
@@ -1619,7 +1856,7 @@ fn final_profile(profile: &Profile, network: &FinalNetworkParameters) -> Profile
 /// Local HTTP/SOCKS clients of an HTTP/SOCKS exit pass hostnames to the final
 /// proxy when its DNS is automatic. IP routing rules still resolve first, and
 /// explicit local, system or chain DNS choices keep their resolution path.
-fn proxy_exit_profile(
+pub(crate) fn proxy_exit_profile(
     profile: &Profile,
     network: &FinalNetworkParameters,
     config: &usque_core::chain_exit::ProxyProfile,
@@ -1769,7 +2006,160 @@ impl TunPacketIo {
 mod tests {
     use super::*;
     use crate::netstack::{ExternalPacketChannels, ManagedTunnelRuntime};
-    use usque_core::vpngate::GateStage;
+
+    async fn memory_proxy_exit(
+        mut profile: Profile,
+        source: usque_core::chain_exit::ChainSource,
+        transport: usque_core::chain_exit::ProxyDnsTransport,
+        servers: Vec<IpAddr>,
+    ) -> (DataPlaneRuntime, ExternalPacketChannels) {
+        use usque_core::chain_exit::{
+            ChainExitSettings, ImportSecrets, ProxyAuthMode, ProxyExitConfiguration,
+            ValidatedProfile,
+        };
+        let mut secrets = ImportSecrets::default();
+        secrets.proxy = Some(ProxyExitConfiguration {
+            host: "198.51.100.10".into(),
+            port: 1080,
+            auth_mode: ProxyAuthMode::None,
+            dns_servers: servers,
+            dns_transport: transport,
+        });
+        let parsed = ValidatedProfile::parse(source, &secrets).unwrap();
+        let summary = parsed
+            .summary("Test proxy", uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+            .unwrap();
+        profile.chain_exit = Some(ChainExitSettings {
+            enabled: true,
+            source,
+            profile_id: Some(summary.id),
+            revision: Some(summary.revision),
+            ..Default::default()
+        });
+        profile.frontends = usque_core::FrontendSettings {
+            tunnel: true,
+            socks5: false,
+            http: false,
+        };
+        let server = summary.server_summary();
+        let prepared = PreparedProfile::imported(summary, parsed, secrets);
+        let (mut runtime, channels) = memory_warp_with_profile(&profile).await;
+        runtime.warp_network.dns_servers = profile.dns_servers.clone();
+        runtime
+            .install_gate(
+                &profile,
+                crate::socket::noop_socket_protector(),
+                Arc::new(GeoDirectPolicy::disabled()),
+                VpnGateStart {
+                    continuous: true,
+                    selected: Some((server, prepared).into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        (runtime, channels)
+    }
+
+    fn proxy_frontend(runtime: &DataPlaneRuntime) -> &L4Runtime {
+        let GateFrontend::Stream(frontend) = &runtime.gate.as_ref().unwrap().frontend else {
+            panic!("expected stream proxy");
+        };
+        frontend
+    }
+
+    #[tokio::test]
+    async fn automatic_proxy_dns_selects_doh_before_filtering_the_default_pair() {
+        use usque_core::chain_exit::{ChainSource, ProxyDnsTransport};
+        for source in [ChainSource::HttpProxy, ChainSource::Socks5Proxy] {
+            let (mut runtime, _channels) =
+                memory_proxy_exit(Profile::default(), source, ProxyDnsTransport::Auto, vec![])
+                    .await;
+            let services = proxy_frontend(&runtime).proxy_services();
+            assert!(services.resolver.final_doh().is_some());
+            assert_eq!(
+                runtime.gate_status().final_dns_transport.as_deref(),
+                Some("doh")
+            );
+            assert_eq!(
+                services.resolver.servers(),
+                [IpAddr::V4(usque_core::config::DEFAULT_DNS_V4)]
+            );
+            runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_exit_keeps_desktop_capture_separate_from_tunnel_egress() {
+        use usque_core::chain_exit::{ChainSource, ProxyDnsTransport};
+        let (mut runtime, _channels) = memory_proxy_exit(
+            Profile::default(),
+            ChainSource::Socks5Proxy,
+            ProxyDnsTransport::Auto,
+            vec![],
+        )
+        .await;
+        let capture = if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            Some("2001:db8::2".parse().unwrap())
+        } else {
+            None
+        };
+        assert_eq!(runtime.network_parameters().ipv6, capture);
+        assert_eq!(
+            runtime.assigned_ipv6(),
+            capture.unwrap_or(Ipv6Addr::UNSPECIFIED)
+        );
+        assert!(runtime.gate.as_ref().unwrap().network.ipv6.is_none());
+        assert!(proxy_frontend(&runtime).assigned_ipv6.is_unspecified());
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn proxy_tcp_dns_uses_the_filtered_servers_and_respects_configured_transport() {
+        use usque_core::chain_exit::{ChainSource, ProxyDnsTransport};
+        let builtin = IpAddr::V4(usque_core::config::DEFAULT_DNS_V4);
+        let custom: IpAddr = "9.9.9.9".parse().unwrap();
+        let v6: IpAddr = "2620:fe::fe".parse().unwrap();
+        for (transport, inherited, chain, expected) in [
+            (
+                ProxyDnsTransport::Auto,
+                vec![builtin],
+                vec![],
+                vec![builtin],
+            ),
+            (
+                ProxyDnsTransport::Tcp,
+                Profile::default().dns_servers,
+                vec![],
+                vec![builtin],
+            ),
+            (
+                ProxyDnsTransport::Auto,
+                vec![builtin],
+                vec![v6, custom],
+                vec![custom],
+            ),
+            (ProxyDnsTransport::Tcp, vec![custom], vec![v6], vec![custom]),
+            (ProxyDnsTransport::Auto, vec![v6], vec![v6], vec![]),
+        ] {
+            let profile = Profile {
+                dns_servers: inherited,
+                ..Default::default()
+            };
+            let (mut runtime, _channels) =
+                memory_proxy_exit(profile, ChainSource::HttpProxy, transport, chain).await;
+            let resolver = proxy_frontend(&runtime).proxy_services().resolver;
+            assert!(resolver.final_doh().is_none());
+            assert_eq!(
+                runtime.gate_status().final_dns_transport.as_deref(),
+                Some("tcp")
+            );
+            assert_eq!(runtime.gate_status().dns_unavailable, expected.is_empty());
+            assert_eq!(runtime.network_parameters().dns_servers, expected);
+            assert_eq!(resolver.servers(), expected);
+            runtime.shutdown().await;
+        }
+    }
 
     #[test]
     fn final_dns_filters_each_candidate_without_replacing_explicit_unreachable_dns() {
@@ -1919,6 +2309,71 @@ mod tests {
                 retained
             );
         }
+    }
+
+    #[test]
+    fn proxy_exit_network_does_not_inherit_the_warp_ipv6_identity() {
+        use usque_core::chain_exit::{
+            ChainProtocol, Endpoint, ProxyAuthMode, ProxyDnsTransport, ProxyProfile,
+        };
+        let profile = Profile::default();
+        let warp = FinalNetworkParameters {
+            ipv4: Some("172.16.0.2".parse().unwrap()),
+            ipv6: Some("2606:4700:110:81ce:342b:3a45:d050:c359".parse().unwrap()),
+            dns_servers: vec![
+                "1.1.1.1".parse().unwrap(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ],
+            mtu: 1280,
+        };
+        let proxy = |dns_servers: Vec<IpAddr>| ProxyProfile {
+            protocol: ChainProtocol::Socks5,
+            endpoint: Endpoint::parse("192.0.2.10", "1080", 0).unwrap(),
+            auth_mode: ProxyAuthMode::None,
+            dns_servers,
+            dns_transport: ProxyDnsTransport::Auto,
+        };
+
+        let network = proxy_exit_network(&profile, &warp, &proxy(vec![]));
+        assert_eq!(network.ipv4, warp.ipv4);
+        assert_eq!(network.ipv6, None);
+        assert_eq!(
+            network.dns_servers,
+            vec!["1.1.1.1".parse::<IpAddr>().unwrap()]
+        );
+
+        // Explicit IPv4 chain DNS is retained; IPv6 entries cannot be
+        // advertised next to an IPv4-only interface.
+        let network = proxy_exit_network(
+            &profile,
+            &warp,
+            &proxy(vec![
+                "9.9.9.9".parse().unwrap(),
+                "2620:fe::fe".parse().unwrap(),
+            ]),
+        );
+        assert_eq!(
+            network.dns_servers,
+            vec!["9.9.9.9".parse::<IpAddr>().unwrap()]
+        );
+
+        // An IPv6-only chain DNS falls back to the profile's IPv4 resolver so
+        // the platform is never left without DNS.
+        let network = proxy_exit_network(
+            &profile,
+            &warp,
+            &proxy(vec!["2620:fe::fe".parse().unwrap()]),
+        );
+        assert_eq!(
+            network.dns_servers,
+            profile
+                .dns_servers
+                .iter()
+                .copied()
+                .filter(IpAddr::is_ipv4)
+                .collect::<Vec<_>>()
+        );
+        assert!(!network.dns_servers.is_empty());
     }
 
     fn slab_udp(slab: &mut crate::tun_pump::TunReadSlab, mtu: usize) -> BytesMut {
@@ -2535,6 +2990,10 @@ mod tests {
         assert!(runtime.listeners().is_empty());
         assert_eq!(runtime.gate_status().stage, GateStage::Error);
         assert_eq!(
+            runtime.gate_status().failure_source,
+            Some(GateFailureSource::Local)
+        );
+        assert_eq!(
             old_policy.route_host("direct.test"),
             crate::GeoRoute::Tunnel
         );
@@ -2607,6 +3066,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failure_source_survives_shutdown_of_the_whole_chain() {
+        for source in [
+            GateFailureSource::Warp,
+            GateFailureSource::ProxyNode,
+            GateFailureSource::Local,
+        ] {
+            let (mut runtime, channels) = memory_warp().await;
+            runtime.quiesce_final();
+            if source == GateFailureSource::Warp {
+                let failure = TransportError::EndpointPinMismatch.failure(None, None);
+                channels
+                    .health
+                    .send_replace(failed_underlay(runtime.path(), failure));
+            } else if source == GateFailureSource::Local {
+                runtime.transition_status.stage = GateStage::ConfiguringNetwork;
+            }
+            runtime.fail_gate(GateFailure::Transport).await;
+            let status = runtime.gate_status();
+            assert_eq!(status.warp_stage.as_deref(), Some("disconnected"));
+            assert_eq!(status.failure_source, Some(source));
+            runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn gate_failure_cancels_warp_but_a_pending_node_switch_does_not() {
         let (mut runtime, channels) = memory_warp().await;
         let profile = DataPlaneRuntime::headless_profile(&Profile::default());
@@ -2643,6 +3127,34 @@ mod tests {
         ));
         runtime.shutdown().await;
     }
+    #[test]
+    fn mesh_requires_verified_zero_trust_credentials_and_matching_policy() {
+        let key = usque_core::MasqueKeyPair::generate();
+        let mut identity = MasqueTlsIdentity::new(
+            key.private_sec1_der().unwrap(),
+            &key.public_spki_der().unwrap(),
+            "100.96.1.1".parse().unwrap(),
+            "2606:4700:cf1:1000::1".parse().unwrap(),
+        )
+        .unwrap();
+        let profile = Profile {
+            mesh_inbound: true,
+            ..Profile::default()
+        };
+        let policy = GeoDirectPolicy::disabled()
+            .with_custom_rules(&profile)
+            .unwrap();
+        assert!(validate_private_policy(&profile, &identity, &policy).is_err());
+        identity.provider = Some(usque_core::IdentityProvider::Consumer);
+        assert!(validate_private_policy(&profile, &identity, &policy).is_err());
+        identity.provider = Some(usque_core::IdentityProvider::zero_trust("example").unwrap());
+        assert!(validate_private_policy(&profile, &identity, &policy).is_ok());
+        assert!(
+            validate_private_policy(&profile, &identity, &GeoDirectPolicy::disabled()).is_err()
+        );
+        assert!(validate_private_policy(&Profile::default(), &identity, &policy).is_err());
+    }
+
     #[tokio::test]
     async fn caller_keeps_startup_evidence_when_no_runtime_is_created() {
         struct Denied;

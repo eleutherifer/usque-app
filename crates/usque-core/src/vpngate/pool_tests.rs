@@ -831,6 +831,7 @@ fn udp_selections_are_rejected_in_l4_proxy_mode() {
                 vpn_gate: VpnGateSettings {
                     enabled: true,
                     selection: Some(selection.clone()),
+                    country: None,
                 },
                 ..Default::default()
             };
@@ -846,5 +847,223 @@ fn udp_selections_are_rejected_in_l4_proxy_mode() {
                 assert_eq!(prepared.protocol.requires_udp(), udp);
             }
         }
+    }
+}
+
+fn verified_japanese_server() -> (ServerSummary, i64) {
+    let mut fixture = Fixture::new();
+    let checked = "2026-09-13T04:00:00.000Z";
+    fixture.edit_servers(|document| {
+        for node in document["servers"].as_array_mut().unwrap() {
+            node["vpn_probe"] = scheduled(node, "verified", "connected", checked);
+        }
+    });
+    let jp = pool_list(&fixture, ListSort::Status)
+        .into_iter()
+        .find(|s| s.country_code.as_deref() == Some("JP"))
+        .unwrap();
+    (jp, pool::timestamp(checked).unwrap())
+}
+
+#[test]
+fn regional_auto_requires_a_current_positive_public_result() {
+    let (mut jp, now) = verified_japanese_server();
+    assert!(jp.verified_for_region("JP", now));
+    assert!(!jp.verified_for_region("US", now));
+    assert!(!jp.verified_for_region("JP", now - 1));
+    assert!(!jp.verified_for_region("JP", now + 86_400_001));
+    jp.pool.as_mut().unwrap().present_in_latest_source = false;
+    assert!(jp.verified_for_region("JP", now));
+    jp.pool.as_mut().unwrap().in_pool = false;
+    assert!(!jp.verified_for_region("JP", now));
+    jp.pool.as_mut().unwrap().in_pool = true;
+    for status in [VpnProbeStatus::Unknown, VpnProbeStatus::Failed] {
+        jp.pool.as_mut().unwrap().vpn_status = status;
+        assert!(!jp.verified_for_region("JP", now));
+    }
+    jp.pool = None;
+    assert!(!jp.verified_for_region("JP", now));
+}
+
+#[test]
+fn smart_picker_counts_distinct_verified_ips_before_paging_or_attempt_limits() {
+    let (template, now) = verified_japanese_server();
+    let mut servers = Vec::new();
+    for index in 1..=26 {
+        let mut server = template.clone();
+        server.ip = [1, 1, 1, index].into();
+        server.id = format!("entry-{index}");
+        servers.push(server);
+    }
+    let mut duplicate = servers[0].clone();
+    duplicate.id = "other-id".into();
+    servers.insert(1, duplicate);
+    let mut failed = servers[0].clone();
+    failed.pool.as_mut().unwrap().vpn_status = VpnProbeStatus::Failed;
+    servers.insert(0, failed);
+    let totals = favorites::country_summaries(&servers, false, now);
+    assert_eq!(totals.len(), 1);
+    assert_eq!(totals[0].server_count, 28);
+    assert_eq!(totals[0].verified_count, 26);
+    assert_eq!(
+        favorites::country_summaries(&servers, true, now)[0].verified_count,
+        0
+    );
+    assert_eq!(
+        favorites::country_summaries(&servers, false, now + 86_400_001)[0].verified_count,
+        0
+    );
+    assert_eq!(
+        pool::select_region_nodes(servers.into_iter().map(Ok), "JP", &Default::default(), now)
+            .unwrap()
+            .len(),
+        crate::exit_region::MAX_NODES
+    );
+}
+
+#[test]
+fn regional_auto_keeps_five_distinct_fast_verified_servers_without_padding() {
+    let (template, now) = verified_japanese_server();
+    let make = |octet: u8, latency: u64| {
+        let mut s = template.clone();
+        s.ip = [192, 0, 2, octet].into();
+        s.id = format!("server-{octet}-{latency}");
+        s.pool.as_mut().unwrap().vpn_https_ms = Some(latency);
+        s
+    };
+    let mut failed = make(11, 1);
+    failed.pool.as_mut().unwrap().vpn_status = VpnProbeStatus::Failed;
+    let mut other = make(12, 1);
+    other.country_code = Some("KR".into());
+    let mut nodes = vec![other, failed, make(1, 30), make(1, 10)];
+    let selected = |nodes: &[ServerSummary]| {
+        pool::select_region_nodes(
+            nodes.iter().cloned().map(Ok),
+            "JP",
+            &Default::default(),
+            now,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(selected(&nodes), ["server-1-10"]);
+    nodes.extend((2..=10).rev().map(|n| make(n, 10 * u64::from(n))));
+    assert_eq!(
+        selected(&nodes),
+        [
+            "server-1-10",
+            "server-2-20",
+            "server-3-30",
+            "server-4-40",
+            "server-5-50"
+        ]
+    );
+}
+
+#[test]
+fn country_counts_and_auto_selection_use_the_same_public_pool_before_paging() {
+    let mut fixture = Fixture::new();
+    let now = crate::UtcTimestamp::now().to_rfc3339_millis();
+    fixture.edit_servers(|document| {
+        for node in document["servers"].as_array_mut().unwrap() {
+            node["present_in_latest_source"] = json!(false);
+            node["vpn_probe"] = scheduled(node, "verified", "connected", &now);
+            if node["country_code"] == "JP" {
+                // A failed test at the same time invalidates a success.
+                node["local_vpn_probe"] = sweep(node, None, &now);
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let store = CatalogueStore::new(dir.path());
+    store
+        .save_pool(&fixture.pool(), 42, RAW_URL, false)
+        .unwrap();
+    let page = store
+        .list(&ListQuery {
+            country_code: Some("JP".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.servers.len(), 1);
+    assert_eq!(page.servers[0].country_code.as_deref(), Some("JP"));
+    let countries: Vec<_> = page
+        .countries
+        .iter()
+        .filter(|c| c.verified_count != 0)
+        .collect();
+    assert_eq!(countries.len(), 1);
+    assert_eq!(countries[0].country_code.as_deref(), Some("US"));
+    assert_eq!(countries[0].verified_count, 1);
+    assert_eq!(
+        serde_json::to_value(countries[0]).unwrap()["verified_count"],
+        1
+    );
+    assert_eq!(
+        store
+            .region_candidates("US", &Default::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .region_candidates("JP", &Default::default())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn regional_auto_uses_recent_verified_us_and_vn_servers_missing_from_the_latest_csv() {
+    let (template, now) = verified_japanese_server();
+    for (code, count) in [("US", 26u8), ("VN", 15)] {
+        let mut nodes: Vec<_> = (1..=count)
+            .map(|n| {
+                let mut node = template.clone();
+                node.country_code = Some(code.to_owned());
+                node.id = format!("{code}-{n}");
+                node.ip = [192, 0, 2, n].into();
+                let meta = node.pool.as_mut().unwrap();
+                meta.present_in_latest_source = false;
+                meta.vpn_https_ms = Some(n.into());
+                node
+            })
+            .collect();
+        let select = |nodes: &[ServerSummary]| {
+            pool::select_region_nodes(
+                nodes.iter().cloned().map(Ok),
+                code,
+                &Default::default(),
+                now,
+            )
+            .unwrap()
+        };
+        let selected = select(&nodes);
+        assert_eq!(selected.len(), crate::exit_region::MAX_NODES);
+        assert_eq!(selected[0].id, format!("{code}-1"));
+        // An excluded node gives its place to the next one.
+        let next = pool::select_region_nodes(
+            nodes.iter().cloned().map(Ok),
+            code,
+            &[format!("{code}-1")].into(),
+            now,
+        )
+        .unwrap();
+        assert_eq!(next.len(), crate::exit_region::MAX_NODES);
+        assert_eq!(next[0].id, format!("{code}-2"));
+        nodes
+            .last_mut()
+            .unwrap()
+            .pool
+            .as_mut()
+            .unwrap()
+            .present_in_latest_source = true;
+        let selected = select(&nodes);
+        assert_eq!(selected[0].id, format!("{code}-{count}"));
+        assert_eq!(selected[1].id, format!("{code}-1"));
     }
 }

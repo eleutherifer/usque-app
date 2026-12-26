@@ -21,6 +21,7 @@ abstract interface class InitialIdentityClient {
     UsqueProfile profile, {
     required String operationId,
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     bool resumeOnly = false,
     String? licenseKey,
     String? teamName,
@@ -186,6 +187,9 @@ abstract interface class OnboardingPermissionsClient {
 
 class LinuxServiceState {
   const LinuxServiceState({
+    this.ostree = false,
+    this.runtimeMissing = false,
+    this.socketMissing = false,
     this.installed = false,
     this.compatible = false,
     this.canInstall = false,
@@ -194,12 +198,18 @@ class LinuxServiceState {
 
   factory LinuxServiceState.fromMap(Map<Object?, Object?> map) =>
       LinuxServiceState(
+        ostree: map['ostree'] == true,
+        runtimeMissing: map['runtime_missing'] == true,
+        socketMissing: map['socket_missing'] == true,
         installed: map['installed'] == true,
         compatible: map['compatible'] == true,
-        canInstall: map['can_install'] == true,
+        canInstall: map['ostree'] != true && map['can_install'] == true,
         canRepair: map['can_repair'] == true,
       );
 
+  final bool ostree;
+  final bool runtimeMissing;
+  final bool socketMissing;
   final bool installed;
   final bool compatible;
   final bool canInstall;
@@ -254,6 +264,7 @@ class MacosServiceState {
 abstract interface class MacosServiceClient {
   Future<MacosServiceState> getMacosServiceState();
   Future<void> maintainMacosService(MacosServiceAction action);
+  Future<void> restartMacosEngineAfterCleanup();
   Future<void> relaunchMacosAppAfterCleanup();
 }
 
@@ -280,6 +291,7 @@ class EngineSnapshotEvent {
     this.diagnosticsChanged = false,
     this.networkSettings,
     this.endpointSubscriptionProbeProgress,
+    this.activeTunnelHosts,
   });
 
   final EngineSnapshot? snapshot;
@@ -290,6 +302,7 @@ class EngineSnapshotEvent {
   final bool diagnosticsChanged;
   final NetworkSettingsState? networkSettings;
   final Map<String, Object?>? endpointSubscriptionProbeProgress;
+  final int? activeTunnelHosts;
 }
 
 /// Non-secret desktop startup data; identities still need full validation.
@@ -335,6 +348,7 @@ abstract interface class EngineClient {
   Future<void> provisionIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -343,6 +357,7 @@ abstract interface class EngineClient {
   Future<ProfileCatalog> createProfileWithIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -443,6 +458,34 @@ abstract interface class EngineClient {
   void dispose();
 }
 
+/// The Windows dialog returns a candidate path only. The Agent opens and
+/// verifies the selected executable independently on every activation.
+Future<String?> chooseWindowsApplicationPath() async {
+  const channel = MethodChannel('io.github.georgexie2333.usque/engine');
+  return channel.invokeMethod<String>('chooseApplicationPath');
+}
+
+abstract interface class DesktopPerAppSessionClient {
+  Future<DesktopPerAppStatus> readDesktopPerAppStatus();
+
+  Future<DesktopPerAppStatus> changeDesktopPerAppSession({
+    required String token,
+    required String operationId,
+    required DesktopPerAppReview? review,
+  });
+}
+
+/// Versioned, device-local selections. Android's package APIs remain separate.
+abstract interface class DesktopPerAppClient {
+  Future<DesktopPerAppDraft> readDesktopPerAppDraft();
+
+  Future<DesktopPerAppDraft> saveDesktopPerAppDraft(
+    PerAppProxySettings settings, {
+    required String expectedRevision,
+    required String operationId,
+  });
+}
+
 abstract interface class AdsRulesClient {
   Future<List<GeoRulesUpdateResult>> updateAdsRules();
 }
@@ -477,6 +520,14 @@ abstract interface class ProtonVpnClient {
 abstract interface class ProtonHumanVerificationClient {
   Future<Uint8List?> completeProtonHumanVerification(Uint8List handoff);
   Future<void> cancelProtonHumanVerification();
+}
+
+abstract interface class TunnelHostClient {
+  Future<Map<String, Object?>> tunnelHostCommand(
+    Map<String, Object?> command, {
+    String token = '',
+    String apiToken = '',
+  });
 }
 
 abstract interface class EndpointSubscriptionClient {
@@ -609,6 +660,7 @@ class MethodChannelEngineClient
     UsqueProfile profile, {
     required String operationId,
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     bool resumeOnly = false,
     String? licenseKey,
     String? teamName,
@@ -618,6 +670,7 @@ class MethodChannelEngineClient
       'operation_id': operationId,
       'profile_id': profile.id,
       'method': method.name,
+      if (useP384) 'use_p384': true,
       'resume_only': resumeOnly,
       'license_key': licenseKey,
       'team_name': teamName,
@@ -1137,6 +1190,7 @@ class MethodChannelEngineClient
   Future<void> provisionIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -1144,6 +1198,7 @@ class MethodChannelEngineClient
     await _invoke<void>('provisionIdentity', <String, Object?>{
       'profile_id': profile.id,
       'method': method.name,
+      if (useP384) 'use_p384': true,
       'license_key': licenseKey,
       'team_name': teamName,
       'callback_uri': callbackUri,
@@ -1156,6 +1211,7 @@ class MethodChannelEngineClient
   Future<ProfileCatalog> createProfileWithIdentity(
     UsqueProfile profile, {
     required IdentityProvisioningMethod method,
+    bool useP384 = false,
     String? licenseKey,
     String? teamName,
     String? callbackUri,
@@ -1166,6 +1222,7 @@ class MethodChannelEngineClient
         <String, Object?>{
           'profile': profile.toMap(),
           'method': method.name,
+          if (useP384) 'use_p384': true,
           'license_key': licenseKey,
           'team_name': teamName,
           'callback_uri': callbackUri,
@@ -1525,6 +1582,8 @@ Map<String, ProfileIdentityStatus> _identityStatusesFromMap(
         orElse: () => IdentityProvider.consumer,
       ),
       organization: value['organization'] as String? ?? '',
+      assignedIpv4: value['assigned_ipv4'] as String? ?? '',
+      assignedIpv6: value['assigned_ipv6'] as String? ?? '',
       registeredEndpointIpv4:
           value['registered_endpoint_ipv4'] as String? ?? '',
       registeredEndpointIpv6:

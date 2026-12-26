@@ -10,7 +10,7 @@ The release workflow uses a dedicated project-controlled identity for each platf
 
 - Windows Authenticode for the installer bundle, its detached Burn engine, its native setup EXE, the update MSI, and every EXE/DLL in the Windows application payload inside that MSI except the official Wintun DLL
 - a self-signed code-signing certificate for the macOS app, its nested code and each native DMG
-- an Ed25519 key for Linux package manifests and AppImage service payload manifests
+- an Ed25519 key for Linux package manifests, AppImage service payload manifests and the headers of all six Cloudflare Tunnel connector packages
 - an Android release certificate for every official APK
 
 Those identities are not a public CA and are not in the Windows Root or Trusted Publisher stores. Windows will show an unknown-publisher warning. That is expected. The installer does not install the certificate into the machine trust stores.
@@ -48,6 +48,7 @@ the final DMG with the project certificate.
 | Official Wintun DLL (`amd64` / `arm64`) | original vendor signature; Usque redistributes those files and does not re-sign them |
 | macOS arm64 and x86_64 DMGs and bundled code | project self-signed certificate, pinned by [DER SHA-256](../packaging/macos/release-certificate.sha256) |
 | Linux amd64/arm64 AppImage, deb and rpm; AppImage service payload | Ed25519 manifests verified against the checked-in [public key](../packaging/linux/release-public-key.hex) |
+| Cloudflare Tunnel connector packages (`.utb`) for all desktop platforms | Ed25519 header signature from the Linux key. The Windows and macOS executables inside also carry their platform identity |
 | Official per-ABI and universal APKs | project Android release certificate |
 | Local validation MSI/APK | a throwaway identity created on the build machine; never official |
 
@@ -74,7 +75,8 @@ Only the release maintainer may approve `release-signing` and `release-publish`.
 For future releases, collect all seven platform signing review requests before
 approving `release-signing` as one batch. Keep each platform bound to the
 protected environment; batching does not transfer approval or secrets to an
-unprotected job. The checked-in batching helper is read-only unless the
+unprotected job. The Cloudflare Tunnel connector job asks for one more
+`release-signing` review after those seven succeed. The checked-in batching helper is read-only unless the
 maintainer explicitly authorizes its approval mode, which rechecks the exact
 candidate and includes only `release-signing`. Never bypass a protection rule
 or automatically retry a partial/uncertain approval. `release-publish` remains
@@ -85,16 +87,16 @@ The published `v0.3.2` used only the Windows and Android identities; it
 predates Linux packaging and the Linux key signed none of its assets. Linux
 packages first shipped in v0.3.3-beta.1; beta.2, v0.3.3, v0.3.4, v0.3.5, and
 v0.3.6-beta.1 retain that identity, and v0.3.5 introduced the pinned macOS
-project certificate. For the current target release, v0.4.0, retain the existing
+project certificate. For the current target release, v0.4.1, retain the existing
 Windows/Android identities, the fixed Linux key and the pinned macOS project
 certificate. Before approving signing, confirm the live environment protection
 settings, the public certificate fingerprints, the checked-in Linux public
 key, and Android's **Registered** application-ID/certificate pair.
 Before approving publication, review the exact tagged commit and staged
-`release-manifest.json`; its sixteen package names, sizes, SHA-256 values and
+`release-manifest.json`; its 22 package names, sizes, SHA-256 values and
 signer fingerprints must describe the candidate produced by that release run.
 A documentation review, a previous release's signatures or a local compile is
-not that evidence. The checked-in workflow targets `v0.4.0` and requires
+not that evidence. The checked-in workflow targets `v0.4.1` and requires
 exact-SHA push CI and CodeQL (`main` for stable tags, or `release/$RELEASE_TAG`
 for prerelease tags) plus both approvals. See [Release process](RELEASE.md). Documentation preparation
 does not authorize key access, signing or publication.
@@ -110,7 +112,11 @@ leaf on both signing runners. PR and branch CI uses throwaway identities.
 
 Both native Mac jobs must pass before staging. Each checks the ordinary proxy
 build, signs and verifies the app, its Mach-O files and the final disk image,
-then attests the DMG digest through GitHub Actions. Staging verifies that
+then attests the DMG digest through GitHub Actions. Before signing the image,
+the job mounts it read-only and repeats the build and certificate checks on the
+app copy it contains. The only Python packages the jobs install are the
+hash-locked [Finder window layout packages](../tool/macos_dmg_requirements.lock).
+Staging verifies that
 provenance against the exact tag and commit. Publication has an independent
 `release-publish` review.
 

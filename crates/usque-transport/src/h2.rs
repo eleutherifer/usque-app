@@ -26,8 +26,6 @@ use bytes::Buf;
 use bytes::{Bytes, BytesMut};
 use h2::{Ping, PingPong, RecvStream, SendStream};
 use http::{Method, Request, StatusCode, Version};
-use p256::SecretKey;
-use p256::pkcs8::EncodePrivateKey;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -99,14 +97,16 @@ impl H2FlowControlConfig {
 
 /// Secret and enrolled identity material required by a MASQUE TLS session.
 ///
-/// The SEC1 key bytes remain zeroizing from secure-vault read through BoringSSL
+/// The private key bytes remain zeroizing from secure-vault read through BoringSSL
 /// import. Public pin and assigned addresses are safe to retain for the session.
 #[derive(Clone)]
 pub struct MasqueTlsIdentity {
+    // Bound to this dial only, never part of the serialized enrollment.
+    pub(crate) region: Option<std::sync::Arc<crate::exit_region::RegionRoute>>,
     pub(crate) tls_fingerprint: usque_core::TlsFingerprint,
     #[cfg(test)]
     pub(crate) fingerprint_probe: Option<crate::chrome_fingerprint_tests::Probe>,
-    private_key_sec1_der: Zeroizing<Vec<u8>>,
+    private_key_pkcs8_der: Zeroizing<Vec<u8>>,
     endpoint_pin: EndpointPin,
     pub(crate) provider: Option<usque_core::IdentityProvider>,
     pub(crate) entitlement: Option<usque_core::ConsumerEntitlement>,
@@ -151,15 +151,17 @@ impl MasqueTlsIdentity {
     ) -> Result<Self, TransportError> {
         // Validate before retaining material so malformed vault records fail
         // deterministically rather than surfacing as an opaque TLS error.
-        SecretKey::from_sec1_der(&private_key_sec1_der)
+        let private_key_pkcs8_der = usque_core::MasqueKeyPair::from_sec1_der(&private_key_sec1_der)
+            .and_then(|key| key.private_pkcs8_der())
             .map_err(|_| TransportError::InvalidPrivateKey)?;
         let endpoint_pin = EndpointPin::from_spki_der(endpoint_pin_spki_der)
             .map_err(|_| TransportError::InvalidEndpointPin)?;
         Ok(Self {
+            region: None,
             tls_fingerprint: usque_core::TlsFingerprint::default(),
             #[cfg(test)]
             fingerprint_probe: None,
-            private_key_sec1_der,
+            private_key_pkcs8_der,
             endpoint_pin,
             provider: None,
             entitlement: None,
@@ -275,14 +277,28 @@ impl H2SendHalf {
         batch: PacketBatch,
     ) -> Pin<Box<dyn Future<Output = Result<PacketBatchResult, TransportError>> + Send + 'static>>
     {
+        self.start_checked_batch(batch, |_| true)
+    }
+
+    pub(crate) fn start_checked_batch(
+        &self,
+        mut batch: PacketBatch,
+        admit: impl FnOnce(&mut PacketBatch) -> bool + Send + 'static,
+    ) -> crate::tunnel::BatchSendFuture {
         let sender = self.sender.clone();
         let liveness_failed = self.liveness_failed.clone();
         Box::pin(async move {
             if batch.is_empty() {
                 return Ok(PacketBatchResult::default());
             }
+            let permit = Self::reserve(&sender)
+                .await
+                .map_err(|error| h2_termination_error(&liveness_failed, error))?;
+            if !admit(&mut batch) {
+                return Ok(PacketBatchResult::default());
+            }
             let (encoded, accepted_bytes) = encode_datagram_batch(&batch)?;
-            let accepted_bytes = Self::send_encoded(sender, encoded, accepted_bytes)
+            let accepted_bytes = Self::send_reserved(permit, encoded, accepted_bytes)
                 .await
                 .map_err(|error| h2_termination_error(&liveness_failed, error))?;
             Ok(PacketBatchResult {
@@ -293,23 +309,32 @@ impl H2SendHalf {
     }
 
     async fn send_capsule_inner(&self, capsule: Bytes) -> Result<(), TransportError> {
-        Self::send_encoded(self.sender.clone(), capsule, 0)
+        let permit = Self::reserve(&self.sender)
+            .await
+            .map_err(|error| h2_termination_error(&self.liveness_failed, error))?;
+        Self::send_reserved(permit, capsule, 0)
             .await
             .map_err(|error| h2_termination_error(&self.liveness_failed, error))?;
         Ok(())
     }
 
-    async fn send_encoded(
-        sender: Option<mpsc::Sender<H2Outgoing>>,
+    async fn reserve(
+        sender: &Option<mpsc::Sender<H2Outgoing>>,
+    ) -> Result<mpsc::Permit<'_, H2Outgoing>, TransportError> {
+        sender
+            .as_ref()
+            .ok_or(TransportError::TunnelClosed)?
+            .reserve()
+            .await
+            .map_err(|_| TransportError::TunnelClosed)
+    }
+
+    async fn send_reserved(
+        permit: mpsc::Permit<'_, H2Outgoing>,
         bytes: Bytes,
         accepted_bytes: usize,
     ) -> Result<usize, TransportError> {
         let (completion_tx, completion_rx) = oneshot::channel();
-        let sender = sender.ok_or(TransportError::TunnelClosed)?;
-        let permit = sender
-            .reserve()
-            .await
-            .map_err(|_| TransportError::TunnelClosed)?;
         permit.send(H2Outgoing {
             bytes,
             accepted_bytes,
@@ -453,10 +478,10 @@ impl H2ReceiveHalf {
             if let ConnectIpCapsule::Unknown {
                 capsule_type: DATAGRAM_CAPSULE_TYPE,
                 payload,
-            } = &capsule
+            } = capsule
             {
-                validate_ip_packet(payload)?;
-                self.packets.push_back(payload.clone());
+                validate_ip_packet(&payload)?;
+                self.packets.push_back(payload);
                 continue;
             }
             self.control.apply(&capsule)?;
@@ -629,6 +654,7 @@ pub(crate) async fn connect_h2_with_cancellation(
         }
         Err(_) => return Err(TransportError::EndpointTimeout(endpoint)),
     };
+    pin_state.verify_handshake(attempt)?;
     // The Cloudflare MASQUE TCP endpoint currently accepts the HTTP/2
     // connection preface but does not echo ALPN. Go's http2.Transport follows
     // the same behavior when DialTLSContext is supplied. Reject an explicitly
@@ -1141,17 +1167,51 @@ fn connect_request() -> Result<Request<()>, http::Error> {
 }
 
 pub(crate) struct PinState {
+    require_pq: bool,
+    group: std::sync::OnceLock<&'static str>,
     checked: AtomicBool,
     matched: AtomicBool,
 }
 
 impl PinState {
+    pub(crate) fn observe_group(&self, group: Option<&'static str>) {
+        // No raw TLS or peer-controlled metadata enters diagnostics.
+        let name = group
+            .filter(|value| {
+                matches!(
+                    *value,
+                    "X25519MLKEM768" | "X25519" | "P-256" | "P-384" | "P-521"
+                )
+            })
+            .unwrap_or("unknown");
+        let _ = self.group.set(name);
+    }
+
+    pub(crate) fn verify_handshake(
+        &self,
+        attempt: Option<&ConnectionAttemptTelemetry>,
+    ) -> Result<(), TransportError> {
+        if !self.matched.load(Ordering::SeqCst) {
+            return Err(TransportError::EndpointPinMismatch);
+        }
+        let group = self.group.get().copied().unwrap_or("unknown");
+        if self.require_pq && group != "X25519MLKEM768" {
+            return Err(TransportError::TlsHandshake(
+                "required hybrid key exchange unavailable".into(),
+            ));
+        }
+        if let Some(attempt) = attempt {
+            attempt.negotiated(group);
+        }
+        Ok(())
+    }
+
     pub(crate) fn rejected(&self) -> bool {
         self.checked.load(Ordering::SeqCst) && !self.matched.load(Ordering::SeqCst)
     }
 }
 
-fn tls_connector(
+pub(crate) fn tls_connector(
     identity: &MasqueTlsIdentity,
 ) -> Result<(SslConnector, Arc<PinState>), TransportError> {
     let mut builder = SslConnector::builder(SslMethod::tls())?;
@@ -1161,6 +1221,7 @@ fn tls_connector(
         &mut builder,
         identity.tls_fingerprint,
         crate::tls_fingerprint::Carrier::H2,
+        pin_state.clone(),
         #[cfg(test)]
         identity.fingerprint_probe.clone(),
     )?;
@@ -1179,15 +1240,7 @@ pub(crate) fn configure_client_identity_and_pin(
     builder: &mut SslContextBuilder,
     identity: &MasqueTlsIdentity,
 ) -> Result<Arc<PinState>, TransportError> {
-    // `p256` emits the compact SEC1 form used by the Go oracle. BoringSSL's
-    // `d2i_ECPrivateKey` cannot infer a curve when optional SEC1 parameters
-    // are absent, so normalize it to PKCS#8 before import.
-    let secret_key = SecretKey::from_sec1_der(&identity.private_key_sec1_der)
-        .map_err(|_| TransportError::InvalidPrivateKey)?;
-    let private_key_pkcs8 = secret_key
-        .to_pkcs8_der()
-        .map_err(|_| TransportError::InvalidPrivateKey)?;
-    let private_key = PKey::private_key_from_der(private_key_pkcs8.as_bytes())
+    let private_key = PKey::private_key_from_der(&identity.private_key_pkcs8_der)
         .map_err(|_| TransportError::InvalidPrivateKey)?;
     let certificate = self_signed_certificate(&private_key)?;
 
@@ -1197,6 +1250,8 @@ pub(crate) fn configure_client_identity_and_pin(
 
     let endpoint_pin = identity.endpoint_pin.clone();
     let pin_state = Arc::new(PinState {
+        require_pq: identity.tls_fingerprint.require_pq(),
+        group: Default::default(),
         checked: AtomicBool::new(false),
         matched: AtomicBool::new(false),
     });
@@ -1336,7 +1391,7 @@ pub(crate) mod diagnostic {
                         SubscriptionProbeOutcome::NetworkChanged
                     } else if !pin_ok {
                         SubscriptionProbeOutcome::PinMismatch
-                    } else if !alpn_ok {
+                    } else if !alpn_ok || pin_state.verify_handshake(None).is_err() {
                         SubscriptionProbeOutcome::Failed
                     } else {
                         SubscriptionProbeOutcome::Passed {
@@ -1491,13 +1546,15 @@ pub(crate) fn validate_ip_packet(packet: &[u8]) -> Result<(), TransportError> {
 
 #[derive(Debug, Error)]
 pub enum TransportError {
+    #[error("WARP exit region: {0}")]
+    ExitRegion(#[from] crate::exit_region::RegionError),
     #[error("VPN Gate connection failed ({0:?})")]
     VpnGate(usque_core::vpngate::GateFailure),
     #[error("L4 data plane unavailable ({})", .0.code.as_str())]
     L4(Box<TransportFailure>),
     #[error("the secure identity records are incomplete or invalid")]
     InvalidIdentity,
-    #[error("the enrolled MASQUE private key is not valid P-256 SEC1 DER")]
+    #[error("the enrolled MASQUE private key is not valid P-256 or P-384 SEC1 DER")]
     InvalidPrivateKey,
     #[error("the enrolled MASQUE endpoint pin is not valid P-256 SPKI DER")]
     InvalidEndpointPin,
@@ -1656,18 +1713,27 @@ impl TransportError {
         }
 
         let (code, stage) = match self {
+            Self::ExitRegion(_) => (Code::ConfigurationInvalid, Stage::TunnelStartup),
             Self::VpnGate(reason) => {
                 use usque_core::vpngate::GateFailure;
                 if let GateFailure::Proton(failure) = reason {
                     return failure.failure();
                 }
                 let (code, stage) = match reason {
-                    GateFailure::Transport => (Code::PacketReceiveFailed, Stage::PacketReceive),
+                    GateFailure::Transport | GateFailure::Unreachable => {
+                        (Code::PacketReceiveFailed, Stage::PacketReceive)
+                    }
+                    GateFailure::DirectoryUnavailable => {
+                        (Code::PacketReceiveFailed, Stage::TunnelStartup)
+                    }
                     GateFailure::Authentication => {
                         (Code::AuthenticationFailed, Stage::TlsHandshake)
                     }
                     GateFailure::Certificate => (Code::EndpointPinMismatch, Stage::TlsHandshake),
-                    GateFailure::Configuration | GateFailure::Protocol | GateFailure::Cleanup => {
+                    GateFailure::Cleanup => {
+                        (Code::PlatformRecoveryPending, Stage::PlatformRecovery)
+                    }
+                    GateFailure::Configuration | GateFailure::Protocol | GateFailure::NoNodes => {
                         (Code::ConfigurationInvalid, Stage::TunnelStartup)
                     }
                     GateFailure::AddressChanged => {
@@ -1678,7 +1744,13 @@ impl TransportError {
                 let mut failure = TransportFailure::new(code, stage);
                 failure.retryable = reason.retryable();
                 failure.fallback_allowed = false;
-                return failure;
+                return match reason {
+                    GateFailure::NoNodes => failure.with_sanitized_detail("vpn_gate_no_nodes"),
+                    GateFailure::DirectoryUnavailable => {
+                        failure.with_sanitized_detail("vpn_gate_directory_unavailable")
+                    }
+                    _ => failure,
+                };
             }
             Self::L4(failure) | Self::UnderlayFailure(failure) => return failure.as_ref().clone(),
             Self::InvalidIdentity | Self::InvalidPrivateKey | Self::InvalidEndpointPin => {
@@ -1767,6 +1839,9 @@ impl TransportError {
         };
 
         let mut failure = TransportFailure::new(code, stage);
+        if let Self::ExitRegion(reason) = self {
+            failure = failure.with_sanitized_detail(reason.to_string());
+        }
         failure.transport = transport;
         failure.address_family = family;
         if matches!(self, Self::Ipv6MinimumMtuUnavailable(_)) {
@@ -1800,6 +1875,20 @@ mod tests {
     use crate::socket::{DirectEgressLease, SocketHandle};
     use std::sync::atomic::{AtomicU64, AtomicUsize};
     use usque_core::MasqueKeyPair;
+
+    #[test]
+    fn pending_chain_cleanup_is_terminal_and_does_not_blame_the_profile() {
+        use usque_core::vpngate::GateFailure;
+        use usque_core::{TransportFailureCode as Code, TransportStage as Stage};
+
+        let pending = TransportError::VpnGate(GateFailure::Cleanup).failure(None, None);
+        assert_eq!(pending.code, Code::PlatformRecoveryPending);
+        assert_eq!(pending.stage, Stage::PlatformRecovery);
+        assert!(!pending.retryable && !pending.fallback_allowed);
+        let invalid = TransportError::VpnGate(GateFailure::Configuration).failure(None, None);
+        assert_eq!(invalid.code, Code::ConfigurationInvalid);
+        assert!(!invalid.retryable);
+    }
 
     struct TargetLeaseProtector {
         endpoint: SocketAddr,
@@ -1955,6 +2044,29 @@ mod tests {
     }
 
     #[test]
+    fn strict_postcheck_requires_positive_pin_and_negotiated_group() {
+        for group in [None, Some("other"), Some("X25519"), Some("X25519MLKEM768")] {
+            let pin = super::PinState {
+                require_pq: true,
+                checked: Default::default(),
+                matched: Default::default(),
+                group: Default::default(),
+            };
+            pin.observe_group(group);
+            assert!(matches!(
+                pin.verify_handshake(None),
+                Err(TransportError::EndpointPinMismatch)
+            ));
+            pin.checked.store(true, std::sync::atomic::Ordering::SeqCst);
+            pin.matched.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(
+                pin.verify_handshake(None).is_ok(),
+                group == Some("X25519MLKEM768")
+            );
+        }
+    }
+
+    #[test]
     fn oracle_sec1_identity_normalizes_for_boringssl() {
         let identity_key = MasqueKeyPair::generate();
         let endpoint_key = MasqueKeyPair::generate();
@@ -2069,6 +2181,38 @@ mod tests {
         assert_eq!(first.as_ref(), packet_v4);
         let (_, second, _) = decode_capsule(&encoded[consumed..]).unwrap().unwrap();
         assert_eq!(second.as_ref(), packet_v6);
+    }
+
+    #[tokio::test]
+    async fn h2_rechecks_batch_admission_after_writer_capacity_returns() {
+        let (sender, mut rx) = mpsc::channel(1);
+        let held = sender.clone().reserve_owned().await.unwrap();
+        let send = H2SendHalf {
+            sender: Some(sender),
+            _writer: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+            liveness_failed: Arc::new(AtomicBool::new(false)),
+        };
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check = allowed.clone();
+        let mut ip = [0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&20u16.to_be_bytes());
+        let batch = PacketBatch::single(Bytes::copy_from_slice(&ip));
+        let mut pending = send.start_checked_batch(batch, move |_| check.load(Ordering::Acquire));
+        std::future::poll_fn(|cx| {
+            assert!(pending.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        allowed.store(false, Ordering::Release);
+        drop(held);
+        let result = timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.accepted_bytes, 0);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(rx.capacity(), 1);
     }
 
     #[test]
@@ -2643,6 +2787,36 @@ mod tests {
                 .unwrap(),
             Err(TransportError::TunnelClosed)
         ));
+    }
+
+    #[tokio::test]
+    async fn h2_split_datagram_header_still_rejects_a_malformed_ip_payload() {
+        let mut loopback = connect_h2_loopback().await;
+        // DATAGRAM length 20 encoded as a two-byte varint. The whole IP
+        // payload is on the second DATA, but its IPv4 length field is zero.
+        loopback
+            .receive
+            .framing
+            .feed(Bytes::from_static(&[0, 0x40]));
+        loopback.receive.drain_ready_capsules().unwrap();
+        let mut tail = vec![0; 21];
+        tail[0] = 20;
+        tail[1] = 0x45;
+        loopback.receive.framing.feed(Bytes::from(tail));
+        assert!(matches!(
+            loopback.receive.drain_ready_capsules(),
+            Err(TransportError::MalformedIpPacket)
+        ));
+        assert!(loopback.receive.packets.is_empty());
+        assert_eq!(
+            loopback
+                .quality
+                .performance()
+                .h2
+                .snapshot()
+                .assembly_copy_bytes,
+            3
+        );
     }
 
     #[tokio::test]

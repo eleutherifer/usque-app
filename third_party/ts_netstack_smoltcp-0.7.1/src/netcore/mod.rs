@@ -80,6 +80,8 @@ pub struct Netstack {
     /// a queue in the state, and the accept command just dequeues and returns the first
     /// ready one.
     tcp_listeners: BTreeMap<socket_impl::tcp::ListenerHandle, socket_impl::tcp::TcpListenerState>,
+    // Only persistent listeners need the background accept pump.
+    persistent_listener_count: usize,
     next_tcp_listener_id: usize,
 }
 
@@ -128,6 +130,7 @@ impl Netstack {
             tcp_buffer_allocations: Default::default(),
             tcp_buffer_usage: Default::default(),
             tcp_listeners: Default::default(),
+            persistent_listener_count: 0,
             next_tcp_listener_id: 0,
         }
     }
@@ -382,7 +385,8 @@ impl Netstack {
             }
         }
 
-        if changed {
+        // Timer expiry can close a socket even when egress emits no packet.
+        if !self.pending_tcp_closes.is_empty() {
             self.drain_tcp_closes();
         }
 
@@ -673,8 +677,12 @@ where
             }
         }
 
-        if progress_made {
+        // TIME_WAIT expiry does not have to emit a packet. Reclaim closed
+        // sockets after egress without signalling a spurious I/O wakeup.
+        if (progress_made || *egress_done) && !stack.pending_tcp_closes.is_empty() {
             stack.drain_tcp_closes();
+        }
+        if progress_made {
             Poll::Ready(())
         } else {
             Poll::Pending

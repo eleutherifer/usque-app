@@ -23,6 +23,8 @@ macro_rules! network_fields {
             "data_plane" => data_plane,
             "congestion_control" => congestion_control,
             "masque_connections" => masque_connections,
+            "private_network" => private_network,
+            "mesh_inbound" => mesh_inbound,
             "endpoint.ipv4" => endpoint.ipv4,
             "endpoint.ipv6" => endpoint.ipv6,
             "endpoint.port" => endpoint.port,
@@ -35,6 +37,7 @@ macro_rules! network_fields {
             "dns_mode" => dns_mode,
             "dns_servers" => dns_servers,
             "warp_dns" => warp_dns,
+            "warp_ipv4_only" => warp_ipv4_only,
             "allow_lan" => allow_lan,
             "disable_quic" => disable_quic,
             "split_exclusions" => split_exclusions,
@@ -46,6 +49,7 @@ macro_rules! network_fields {
             "direct_dns" => direct_dns,
             "vpn_gate" => vpn_gate,
             "chain_exit" => chain_exit,
+            "exit_region" => exit_region,
             "proxy.socks5_listeners" => proxy.socks5_listeners,
             "proxy.http_listeners" => proxy.http_listeners,
             "proxy.system_proxy" => proxy.system_proxy,
@@ -159,7 +163,9 @@ impl NetworkSettingsState {
         self.sequence = self.sequence.saturating_add(1);
         self.deferred_fields = match (&self.applied_profile, &self.stored_profile) {
             (Some(applied), Some(stored)) if applied.id == stored.id => {
-                let mut fields = changed_fields(applied, stored)
+                let mut effective = stored.clone();
+                effective.apply_region_transport();
+                let mut fields = changed_fields(applied, &effective)
                     .into_iter()
                     .filter(|field| field != "auto_connect")
                     .collect::<Vec<_>>();
@@ -320,6 +326,21 @@ pub fn merge_patch_with_tier(
         network.endpoint.preset_region = config.network.endpoint.preset_region;
     }
     let mut updated_account = account.clone();
+    if patch.changed_fields.iter().any(|f| f == "private_network") {
+        if !config.is_zero_trust_account(account.id) {
+            return Err(SettingsError::InvalidField);
+        }
+        updated_account
+            .private_network
+            .clone_from(&profile.private_network);
+    }
+    if patch.changed_fields.iter().any(|f| f == "mesh_inbound") {
+        if !config.is_zero_trust_account(account.id) {
+            return Err(SettingsError::InvalidField);
+        }
+        updated_account.mesh_inbound = profile.mesh_inbound;
+    }
+    profile.validate_private_session()?;
     if managed {
         network.endpoint.ipv4 = config.network.endpoint.ipv4;
         network.endpoint.ipv6 = config.network.endpoint.ipv6;
@@ -415,6 +436,16 @@ pub fn plan_application(
         return Ok(deferred_plan());
     }
     let mut target = previous.clone();
+    if previous.active_region().is_some()
+        && stored.active_region().is_none()
+        && fields.iter().any(|f| f == "exit_region")
+    {
+        // The running H3 projection cannot restore preferences by itself.
+        target.transport = stored.transport;
+        target.data_plane = stored.data_plane;
+        target.masque_connections = stored.masque_connections;
+        target.proxy.dns_mode = stored.proxy.dns_mode;
+    }
     for field in fields {
         if !matches!(field.as_str(), "congestion_control" | "auto_connect") {
             copy_field(&mut target, stored, field)?;
@@ -433,15 +464,20 @@ pub fn plan_application(
             }
         }
     }
+    target.apply_region_transport();
     normalize(&mut target)?;
     let class = crate::reconfigure::platform_class(crate::classify_reconfigure(previous, &target));
     if class == ReconfigureClass::PersistOnly {
         return Ok(ApplicationPlan {
             target: None,
             class,
-            status: if changed_fields(previous, stored)
-                .iter()
-                .any(|field| field != "auto_connect")
+            status: if changed_fields(previous, &{
+                let mut effective = stored.clone();
+                effective.apply_region_transport();
+                effective
+            })
+            .iter()
+            .any(|field| field != "auto_connect")
                 || !crate::endpoint_subscriptions::same_subscription_target(
                     previous.subscription_endpoint.as_ref(),
                     stored.subscription_endpoint.as_ref(),
@@ -672,6 +708,119 @@ mod tests {
     }
 
     #[test]
+    fn mesh_is_account_bound_explicit_and_replaces_the_session_in_both_directions() {
+        let mut config = AppConfig::default();
+        let id = config.active_profile_id.unwrap();
+        let mut change = patch(&config, &["mesh_inbound"]);
+        assert!(!change.values.mesh_inbound);
+        change.values.mesh_inbound = true;
+        assert!(merge_patch(&mut config, &change).is_err());
+        let other = Uuid::new_v4();
+        config
+            .insert_account(other, "Consumer".into(), None)
+            .unwrap();
+        config.active_profile_id = Some(id);
+        config
+            .set_managed_endpoint_ips(
+                id,
+                crate::ManagedEndpointIps {
+                    ipv4: "162.159.197.2".parse().unwrap(),
+                    ipv6: "2606:4700:102::2".parse().unwrap(),
+                },
+            )
+            .unwrap();
+        config
+            .identity_bindings
+            .insert(id, crate::IdentityProvider::zero_trust("example").unwrap());
+        let previous = config.active_profile().unwrap();
+        let enabled = merge_patch(&mut config, &change).unwrap();
+        assert!(enabled.mesh_inbound);
+        assert_eq!(changed_fields(&previous, &enabled), ["mesh_inbound"]);
+        assert_eq!(
+            crate::classify_reconfigure(&previous, &enabled),
+            ReconfigureClass::ColdReconnect
+        );
+        assert!(!config.runtime_profile(other).unwrap().mesh_inbound);
+        let mut unrelated = patch(&config, &["auto_connect"]);
+        unrelated.values.mesh_inbound = false;
+        assert!(merge_patch(&mut config, &unrelated).unwrap().mesh_inbound);
+        let restored: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(restored.active_profile().unwrap().mesh_inbound);
+        let mut incompatible = patch(&config, &["data_plane"]);
+        incompatible.values.data_plane = crate::DataPlaneMode::L4Proxy;
+        assert!(merge_patch(&mut config, &incompatible).is_err());
+        change.values.mesh_inbound = false;
+        let disabled = merge_patch(&mut config, &change).unwrap();
+        assert!(!disabled.mesh_inbound);
+        assert_eq!(
+            crate::classify_reconfigure(&enabled, &disabled),
+            ReconfigureClass::ColdReconnect
+        );
+    }
+
+    #[test]
+    fn private_network_stays_with_its_account_and_requires_reconnect() {
+        let mut config = AppConfig::default();
+        let id = config.active_profile_id.unwrap();
+        let mut edit = patch(&config, &["private_network"]);
+        edit.values.private_network = "10.0.0.0/8\nhome.arpa 10.0.0.53"
+            .to_owned()
+            .try_into()
+            .unwrap();
+        assert!(merge_patch(&mut config, &edit).is_err());
+        config
+            .set_managed_endpoint_ips(
+                id,
+                crate::ManagedEndpointIps {
+                    ipv4: "162.159.197.2".parse().unwrap(),
+                    ipv6: "2606:4700:102::2".parse().unwrap(),
+                },
+            )
+            .unwrap();
+        config
+            .identity_bindings
+            .insert(id, crate::IdentityProvider::zero_trust("example").unwrap());
+        let other = Uuid::new_v4();
+        config
+            .insert_account(other, "Consumer".into(), None)
+            .unwrap();
+        config.active_profile_id = Some(id);
+        let previous = config.active_profile().unwrap();
+        let stored = merge_patch(&mut config, &edit).unwrap();
+        assert_eq!(changed_fields(&previous, &stored), ["private_network"]);
+        assert_eq!(
+            crate::classify_reconfigure(&previous, &stored),
+            ReconfigureClass::ColdReconnect
+        );
+        assert!(!stored.exclude_lan_from_tun());
+        assert!(
+            config
+                .runtime_profile(other)
+                .unwrap()
+                .private_network
+                .is_empty()
+        );
+        let mut unsafe_change = patch(&config, &["kill_switch"]);
+        unsafe_change.values.kill_switch = false;
+        assert!(merge_patch(&mut config, &unsafe_change).is_err());
+        config.validate().unwrap();
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.active_profile().unwrap().private_network,
+            stored.private_network
+        );
+        edit.values.private_network = Default::default();
+        assert!(
+            merge_patch(&mut config, &edit)
+                .unwrap()
+                .private_network
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn fingerprint_patch_is_shared_and_requires_reconnection() {
         let mut config = AppConfig::default();
         let previous = config.active_profile().unwrap();
@@ -837,6 +986,60 @@ mod tests {
         assert_eq!(stored.proxy.dns_mode, crate::ProxyDnsMode::Remote);
         assert_eq!(stored.dns_servers, before.dns_servers);
         assert_eq!(stored.proxy.dns_servers, before.proxy.dns_servers);
+    }
+
+    #[test]
+    fn warp_exit_preference_preserves_endpoint_and_reconnects_in_both_directions() {
+        let mut config = AppConfig::default();
+        config.network.ip_policy = crate::IpPolicy::Ipv6Only;
+        for enabled in [true, false] {
+            let previous = config.active_profile().unwrap();
+            let mut edit = patch(&config, &["warp_ipv4_only"]);
+            edit.values.warp_ipv4_only = enabled;
+            edit.values.ip_policy = crate::IpPolicy::Ipv4Only;
+            let stored = merge_patch(&mut config, &edit).unwrap();
+            assert_eq!(stored.ip_policy, crate::IpPolicy::Ipv6Only);
+            assert_eq!(stored.dns_servers, previous.dns_servers);
+            assert_eq!(changed_fields(&previous, &stored), ["warp_ipv4_only"]);
+            let plan = plan_application(
+                Some(&previous),
+                &stored,
+                &edit.changed_fields,
+                ConnectionPhase::Connected,
+                true,
+            )
+            .unwrap();
+            assert_eq!(plan.class, ReconfigureClass::ColdReconnect);
+            assert_eq!(plan.target.unwrap().uses_ipv4_only_warp_exit(), enabled);
+        }
+    }
+
+    #[test]
+    fn ipv4_exit_patch_rejects_incompatible_stored_bootstrap_atomically() {
+        let mut config = AppConfig::default();
+        config.network.warp_dns = crate::WarpDnsSettings {
+            mode: crate::WarpDnsMode::Doh,
+            server_name: "dns.example".into(),
+            bootstrap_ips: vec!["2606:4700:4700::1111".parse().unwrap()],
+            ..Default::default()
+        };
+        config.network.warp_dns.canonicalize();
+        let before = config.clone();
+        let mut edit = patch(&config, &["warp_ipv4_only"]);
+        edit.values.warp_ipv4_only = true;
+        assert!(matches!(
+            merge_patch(&mut config, &edit),
+            Err(SettingsError::Configuration(
+                crate::ConfigError::WarpDnsRequiresIpv4
+            ))
+        ));
+        assert_eq!(config, before);
+        edit.changed_fields.push("warp_dns".into());
+        edit.values
+            .warp_dns
+            .bootstrap_ips
+            .push("1.1.1.1".parse().unwrap());
+        assert!(merge_patch(&mut config, &edit).unwrap().warp_ipv4_only);
     }
 
     #[test]

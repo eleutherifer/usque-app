@@ -65,6 +65,16 @@ pub(crate) struct Lease {
     retry_at: Option<tokio::time::Instant>,
 }
 
+impl Lease {
+    pub(crate) fn location(&self) -> usque_core::proton_vpn::NodeLocation {
+        let node = &self.peer.as_ref().unwrap_or(&self.current.node).metadata;
+        usque_core::proton_vpn::NodeLocation {
+            country: node.country.clone(),
+            city: node.city.clone(),
+        }
+    }
+}
+
 fn current(
     http: &dyn Http,
     generation: Option<u64>,
@@ -109,6 +119,7 @@ pub(super) fn gate_failure(failure: &Failure) -> GateFailure {
         kind,
         code: failure.code,
         http_status: failure.status,
+        exhausted: false,
     })
 }
 
@@ -118,8 +129,13 @@ pub(crate) fn scoped(reason: GateFailure) -> GateFailure {
         GateFailure::Authentication => FailureKind::Authentication,
         GateFailure::Certificate => FailureKind::Certificate,
         GateFailure::Transport | GateFailure::AddressChanged => FailureKind::Transport,
-        GateFailure::Configuration | GateFailure::Protocol | GateFailure::Cleanup => {
-            FailureKind::Protocol
+        GateFailure::Configuration
+        | GateFailure::Protocol
+        | GateFailure::Cleanup
+        | GateFailure::NoNodes
+        | GateFailure::DirectoryUnavailable => FailureKind::Protocol,
+        GateFailure::Unreachable => {
+            return GateFailure::Proton(ConnectionFailure::new(FailureKind::Transport).exhausted());
         }
     };
     GateFailure::Proton(ConnectionFailure::new(kind))
@@ -622,6 +638,7 @@ pub(crate) async fn prepare(
     profile: &mut PreparedProfile,
     warp: crate::InternalNetwork,
     cancel: &CancellationToken,
+    helper_country: Option<&str>,
 ) -> Result<(Arc<TunnelCredentials>, Lease), GateFailure> {
     // The final traffic gate is still closed here (and may close again during
     // authorization recovery). Keep this lease's API and DNS on the existing
@@ -630,7 +647,15 @@ pub(crate) async fn prepare(
     let selector = warp.proton_selector.clone();
     let probe = Arc::new(WarpProbe::new(warp.clone()));
     let http = Arc::new(WarpHttp::new(warp));
-    let result = prepare_with_http(profile, http.clone(), &selector, probe, cancel).await;
+    let result = prepare_with_http(
+        profile,
+        http.clone(),
+        &selector,
+        probe,
+        cancel,
+        helper_country,
+    )
+    .await;
     if result.is_err() {
         http.shutdown().await;
     }
@@ -643,6 +668,7 @@ async fn prepare_with_http(
     selector: &Selector,
     probe: Arc<dyn Probe>,
     cancel: &CancellationToken,
+    helper_country: Option<&str>,
 ) -> Result<(Arc<TunnelCredentials>, Lease), Failure> {
     let stage_started = tokio::time::Instant::now();
     let generation = http.generation();
@@ -673,14 +699,23 @@ async fn prepare_with_http(
     }
     let preference = match &profile.proton_server_id {
         Some(id) => (!id.is_empty()).then(|| id.clone()),
+        // An account-only helper is always automatic, even when the same
+        // account has a pinned server in its persistent chain.
+        None if helper_country.is_some() => None,
         None => record.selected_server().map(str::to_owned),
     };
     let pinned = profile
         .proton_selection
         .selected(record.id, preference.as_deref());
     let selected = preference.clone().or(pinned);
-    // Affinity is volatile runtime state, never a saved manual preference.
-    record.server_id = preference.clone();
+    // A region helper has its own preference and affinity. Persist account
+    // renewal, but leave the user's long-lived Proton server untouched.
+    let saved_preference = if helper_country.is_some() {
+        record.selected_server().map(str::to_owned)
+    } else {
+        preference.clone()
+    };
+    record.server_id = saved_preference.clone();
     record.promote();
     // Automatic selection requires every known city. Legacy or size-trimmed
     // snapshots must fetch a full directory before selecting representatives.
@@ -712,9 +747,23 @@ async fn prepare_with_http(
     let peer = if let Some(id) = selected.as_deref() {
         directory
             .into_iter()
-            .find(|node| node.metadata.id == id)
+            .find(|node| {
+                node.metadata.id == id
+                    && helper_country.is_none_or(|country| {
+                        country.is_empty() || node.metadata.country == country
+                    })
+            })
             .ok_or_else(|| Failure::new("selected_server_unavailable"))?
     } else {
+        // Manual automatic selection spans the selected account. It still
+        // uses temporary affinity and cannot overwrite a saved chain choice.
+        let mut directory = directory;
+        if let Some(country) = helper_country.filter(|c| !c.is_empty()) {
+            directory.retain(|node| node.metadata.country == country);
+            if directory.is_empty() {
+                return Err(Failure::new("selected_server_unavailable"));
+            }
+        }
         selector
             .select(
                 &directory,
@@ -767,7 +816,7 @@ async fn prepare_with_http(
     } else {
         validate_cached(&record, &keys)?;
     }
-    record.server_id = preference;
+    record.server_id = saved_preference;
     record.promote();
     access.save(&record, cancel).await?;
     let credentials = Arc::new(TunnelCredentials {

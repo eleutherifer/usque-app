@@ -21,20 +21,12 @@ class _ControlsEngine extends FakeEngineClient {
   Object? queryFailure;
   NetworkSettingsApplyStatus applyStatus = NetworkSettingsApplyStatus.deferred;
   String? applyError;
-  bool chainAvailable = true;
 
   @override
   Future<EngineCapabilities?> getCapabilities() async => EngineCapabilities(
     tlsFingerprints: TlsFingerprint.values,
     networkSettingsApplication: true,
     automaticEndpoints: true,
-    vpnGateTcp: chainAvailable,
-    chainProfileImport: chainAvailable,
-    chainWireguard: chainAvailable,
-    chainWarpWireguard: chainAvailable,
-    chainProtonVpn: chainAvailable,
-    chainHttpProxy: chainAvailable,
-    chainSocks5Proxy: chainAvailable,
   );
 
   @override
@@ -80,7 +72,6 @@ Future<AppController> _app(
   WidgetTester tester,
   _ControlsEngine engine, {
   UsqueProfile? profile,
-  VoidCallback? onOpen,
   double width = 320,
   double scale = 1,
   LocalePreference locale = LocalePreference.english,
@@ -106,10 +97,7 @@ Future<AppController> _app(
               alignment: Alignment.topLeft,
               child: SizedBox(
                 width: width,
-                child: HomeDesktopControls(
-                  controller: app,
-                  onOpenChainProxy: onOpen ?? () {},
-                ),
+                child: HomeDesktopControls(controller: app),
               ),
             ),
           ),
@@ -135,7 +123,7 @@ void main() {
       );
       final app = await _app(tester, engine, profile: original);
       // The rows keep their natural height.
-      expect(tester.getSize(find.byType(ContentList)).height, 323);
+      expect(tester.getSize(find.byType(ContentList)).height, 232);
       engine.saveBarrier = Completer();
       await tester.tap(_toggle('tun'));
       await tester.pump();
@@ -202,126 +190,6 @@ void main() {
         expect(element.findAncestorWidgetOfExactType<ActionRow>(), isNull);
         expect(element.findAncestorWidgetOfExactType<TextButton>(), isNull);
       }
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.windows),
-  );
-
-  for (final source in ChainSource.values.where(
-    (s) => s != ChainSource.vpnGate,
-  )) {
-    testWidgets(
-      '${source.name} shortcut retains selection and endpoint',
-      (tester) async {
-        final engine = _ControlsEngine();
-        final selection = ChainExitSettings(
-          source: source,
-          profileId: 'saved-profile',
-          revision: 'revision-1',
-          endpointOverride: const ChainEndpoint('192.0.2.10', 443),
-        );
-        final gate = const VpnGateSettings(
-          serverId: 'saved-gate',
-          configSha256: 'saved-config',
-        );
-        final app = await _app(
-          tester,
-          engine,
-          profile: UsqueProfile.defaultProfile().copyWith(
-            chainExit: selection,
-            vpnGate: gate,
-          ),
-        );
-        await tester.tap(_toggle('chain-proxy'));
-        await tester.pumpAndSettle();
-        expect(engine.edits.single.$2, ['chain_exit']);
-        expect(app.activeProfile.chainExit, selection.copyWith(enabled: true));
-        expect(app.activeProfile.vpnGate, gate);
-        await tester.tap(_toggle('chain-proxy'));
-        await tester.pumpAndSettle();
-        expect(app.activeProfile.chainExit, selection);
-        expect(engine.edits.last.$2, ['chain_exit']);
-        expect(engine.calls, isNot(contains('connect')));
-      },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
-    );
-  }
-
-  for (final legacy in [false, true]) {
-    testWidgets(
-      'VPN Gate shortcut retains selection (legacy: $legacy)',
-      (tester) async {
-        final engine = _ControlsEngine();
-        const selection = VpnGateSettings(
-          serverId: 'saved-server',
-          configSha256: 'saved-sha256',
-        );
-        final app = await _app(
-          tester,
-          engine,
-          profile: UsqueProfile.defaultProfile().copyWith(
-            vpnGate: selection,
-            chainExit: legacy
-                ? null
-                : const ChainExitSettings(source: ChainSource.vpnGate),
-          ),
-        );
-        await tester.tap(_toggle('chain-proxy'));
-        await tester.pumpAndSettle();
-        expect(engine.edits.single.$2, ['vpn_gate', if (!legacy) 'chain_exit']);
-        expect(app.activeProfile.vpnGate, selection.copyWith(enabled: true));
-        expect(app.activeProfile.chainEnabled, isTrue);
-        expect(
-          app.activeProfile.chainExit?.source,
-          legacy ? null : ChainSource.vpnGate,
-        );
-        await tester.tap(_toggle('chain-proxy'));
-        await tester.pumpAndSettle();
-        expect(app.activeProfile.vpnGate, selection);
-        expect(app.activeProfile.chainEnabled, isFalse);
-      },
-      variant: TargetPlatformVariant.only(TargetPlatform.windows),
-    );
-  }
-
-  testWidgets(
-    'missing or unsupported chain opens settings without saving',
-    (tester) async {
-      for (final source in ChainSource.values) {
-        var opened = 0;
-        final engine = _ControlsEngine();
-        final app = await _app(
-          tester,
-          engine,
-          onOpen: () => opened++,
-          profile: UsqueProfile.defaultProfile().copyWith(
-            chainExit: ChainExitSettings(source: source),
-          ),
-        );
-        await tester.tap(_toggle('chain-proxy'));
-        await tester.pumpAndSettle();
-        expect(opened, 1);
-        expect(engine.edits, isEmpty);
-        expect(app.activeProfile.chainEnabled, isFalse);
-        await tester.pumpWidget(const SizedBox());
-      }
-      var opened = 0;
-      final engine = _ControlsEngine()..chainAvailable = false;
-      await _app(
-        tester,
-        engine,
-        onOpen: () => opened++,
-        profile: UsqueProfile.defaultProfile().copyWith(
-          chainExit: const ChainExitSettings(
-            source: ChainSource.httpProxy,
-            profileId: 'saved-profile',
-            revision: 'revision-1',
-          ),
-        ),
-      );
-      await tester.tap(_toggle('chain-proxy'));
-      await tester.pumpAndSettle();
-      expect(opened, 1);
-      expect(engine.edits, isEmpty);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.windows),
   );
@@ -540,7 +408,7 @@ void main() {
         engine.current = snapshot;
         await app.refreshSnapshot();
         await tester.pumpAndSettle();
-        for (final kind in ['tun', 'system-proxy', 'chain-proxy']) {
+        for (final kind in ['tun', 'system-proxy']) {
           expect(tester.widget<Switch>(_toggle(kind)).onChanged, isNull);
         }
       }
@@ -567,7 +435,7 @@ void main() {
         const NetworkSettingsState(sourceEpoch: 'busy', sequence: 3),
       );
       await tester.pumpAndSettle();
-      for (final kind in ['tun', 'system-proxy', 'chain-proxy']) {
+      for (final kind in ['tun', 'system-proxy']) {
         expect(tester.widget<Switch>(_toggle(kind)).onChanged, isNull);
       }
       expect(engine.edits, isEmpty);
@@ -583,12 +451,10 @@ void main() {
         LocalePreference.simplifiedChinese,
       ]) {
         for (final brightness in Brightness.values) {
-          var opened = 0;
           final engine = _ControlsEngine();
           await _app(
             tester,
             engine,
-            onOpen: () => opened++,
             width: 240,
             scale: 2,
             locale: locale,
@@ -601,22 +467,6 @@ void main() {
           await tester.sendKeyEvent(LogicalKeyboardKey.space);
           await tester.pumpAndSettle();
           expect(engine.edits.single.$2, ['frontends.tunnel']);
-          await tester.ensureVisible(
-            find.byKey(const ValueKey('home-chain-proxy-settings')),
-          );
-          await tester.tap(
-            find.byKey(const ValueKey('home-chain-proxy-settings')),
-          );
-          await tester.pumpAndSettle();
-          expect(opened, 1);
-          await tester.ensureVisible(
-            find.byKey(const ValueKey('home-chain-proxy-settings')),
-          );
-          await tester.tap(
-            find.byKey(const ValueKey('home-chain-proxy-settings')),
-          );
-          await tester.pumpAndSettle();
-          expect(opened, 2);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox());
         }

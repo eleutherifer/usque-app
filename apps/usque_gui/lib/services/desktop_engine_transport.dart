@@ -302,13 +302,17 @@ class DesktopEngineTransport {
     }
     if (Platform.isWindows || Platform.isLinux) {
       try {
-        final response = await _nativeTransport
-            .invokeMethod<Uint8List>('exchangeFrame', <String, Object>{
-              'pipe_name': _endpoint,
-              'request': request,
-              if (Platform.isLinux) 'engine_pid': _process!.pid,
-              if (Platform.isLinux) 'timeout_ms': timeout.inMilliseconds,
-            });
+        final response = await _nativeTransport.invokeMethod<Uint8List>(
+          'exchangeFrame',
+          <String, Object>{
+            'pipe_name': _endpoint,
+            'request': request,
+            if (Platform.isLinux) 'engine_pid': _process!.pid,
+            // The native deadline releases its I/O thread if the Engine
+            // stalls; Dart's own timeout alone cannot cancel a pipe read.
+            'timeout_ms': timeout.inMilliseconds,
+          },
+        );
         if (response == null) {
           throw const EngineException(
             'ENGINE_IPC_INVALID_RESPONSE',
@@ -407,9 +411,9 @@ class DesktopEngineTransport {
     process?.kill();
   }
 
-  /// The controller has confirmed Disconnect. Wait for the old process to
-  /// release the per-user Engine lease before Launch Services opens the app.
-  Future<void> relaunchMacosAppAfterCleanup() async {
+  /// The controller has confirmed Disconnect. Do not start a second Engine
+  /// until this window's child has released its per-user lease.
+  Future<void> _stopMacosEngineAfterCleanup() async {
     _throwIfDisposed();
     if (_relaunching) {
       throw const EngineException('MACOS_AGENT_BUSY', 'Usque is restarting.');
@@ -430,6 +434,29 @@ class DesktopEngineTransport {
           );
         }
       }
+      if (identical(_process, process)) _process = null;
+      _throwIfDisposed();
+    } catch (_) {
+      _relaunching = false;
+      rethrow;
+    }
+  }
+
+  /// A repaired installation replaces the executable, even at the same
+  /// version. Reopen the pinned sidecar and its event socket, keeping the UI.
+  Future<void> restartMacosEngineAfterCleanup() async {
+    await _stopMacosEngineAfterCleanup();
+    try {
+      await resetEventStream();
+    } finally {
+      _relaunching = false;
+    }
+    await ensureStarted();
+  }
+
+  Future<void> relaunchMacosAppAfterCleanup() async {
+    await _stopMacosEngineAfterCleanup();
+    try {
       await _nativeTransport.invokeMethod<void>('relaunchMacosApp', {
         'cleanup_complete': true,
       });
@@ -678,30 +705,37 @@ Stream<Uint8List> readEventFrames(Stream<List<int>> input) async* {
 @visibleForTesting
 Future<Uint8List> readFrame(Stream<List<int>> stream) async {
   final iterator = StreamIterator<List<int>>(stream);
-  final buffer = BytesBuilder(copy: false);
-  int? expected;
+  final header = Uint8List(4);
+  Uint8List? frame;
+  var used = 0;
   try {
     while (await iterator.moveNext()) {
-      buffer.add(iterator.current);
-      final bytes = buffer.toBytes();
-      if (expected == null && bytes.length >= 4) {
-        expected = ByteData.sublistView(bytes).getUint32(0, Endian.big);
+      final chunk = iterator.current;
+      var offset = 0;
+      if (frame == null) {
+        offset = (4 - used).clamp(0, chunk.length);
+        header.setRange(used, used + offset, chunk);
+        used += offset;
+        if (used < 4) continue;
+        final expected = ByteData.sublistView(header).getUint32(0, Endian.big);
         if (expected > kMaximumFrameBytes) {
           throw const EngineException(
             'ENGINE_IPC_FRAME_TOO_LARGE',
             'The local Engine response exceeded 4 MiB.',
           );
         }
+        frame = Uint8List(expected + 4)..setRange(0, 4, header);
       }
-      if (expected != null && bytes.length >= expected + 4) {
-        if (bytes.length != expected + 4) {
-          throw const EngineException(
-            'ENGINE_IPC_INVALID_RESPONSE',
-            'The local Engine returned trailing frame bytes.',
-          );
-        }
-        return bytes;
+      final end = used + chunk.length - offset;
+      if (end > frame.length) {
+        throw const EngineException(
+          'ENGINE_IPC_INVALID_RESPONSE',
+          'The local Engine returned trailing frame bytes.',
+        );
       }
+      frame.setRange(used, end, chunk, offset);
+      used = end;
+      if (used == frame.length) return frame;
     }
     throw const EngineException(
       'ENGINE_IPC_TRUNCATED',

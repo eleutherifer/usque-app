@@ -48,6 +48,23 @@ impl Job {
     }
 }
 
+pub(crate) fn reset_catalogue() -> bool {
+    if !cancel_refresh() {
+        return false;
+    }
+    let Ok(mut current) = CATALOGUE.get_or_init(|| Mutex::new(None)).lock() else {
+        return false;
+    };
+    if current
+        .as_ref()
+        .is_some_and(|controller| controller.job.is_some())
+    {
+        return false;
+    }
+    *current = None;
+    true
+}
+
 pub(crate) fn cancel_refresh() -> bool {
     #[cfg(feature = "wireguard")]
     if !crate::warp_wireguard::stop() || !crate::proton_vpn::stop() {
@@ -87,6 +104,8 @@ pub(crate) fn signal_cancel() {
 #[derive(Deserialize)]
 pub(crate) struct Request {
     pub command: String,
+    #[serde(skip)]
+    pub region_ipv6_available: bool,
     pub chain_profile: Option<usque_core::chain_exit::ChainProfileRequest>,
     pub warp_wireguard: Option<usque_core::warp_wireguard::Request>,
     #[serde(default)]
@@ -371,6 +390,7 @@ pub(crate) fn command(
         });
     }
     let mut value = serde_json::to_value(&list).map_err(|_| "VPN_GATE_UNAVAILABLE")?;
+    value["region_ipv6_available"] = json!(request.region_ipv6_available);
     value["node_progress"] = json!(controller.downloader.node_progress());
     value["refresh_stage"] = json!(progress.stage);
     value["refresh_failures"] = json!(

@@ -134,6 +134,116 @@ class ReleaseContractTests(unittest.TestCase):
         with self.assertRaises(release_contract.ContractError):
             release_contract.create_manifest(self.root, self.tag, self.commit, "b" * 64, "c" * 64)
 
+    def test_default_candidate_rejects_unlisted_connectors_and_sidecars(self) -> None:
+        args = self.root, self.tag, self.commit, "b" * 64, "c" * 64
+        manifest = release_contract.create_manifest(*args)
+        for extra in ("x.UTB", "usque-tunnel-host-unsigned.manifest.json"):
+            path = self.root / extra
+            path.write_bytes(b"unlisted")
+            with self.assertRaises(release_contract.ContractError):
+                release_contract.create_manifest(*args)
+            with self.assertRaises(release_contract.ContractError):
+                release_contract.verify_artifacts(self.root, manifest)
+            path.unlink()
+
+    def test_tunnel_host_requires_all_six_signed_packages_and_exact_candidate(self) -> None:
+        options = dict(include_linux=True, include_macos=True, include_tunnel_hosts=True)
+        with self.assertRaises(release_contract.ContractError):
+            release_contract.expected_artifact_names(self.tag, include_tunnel_hosts=True)
+        names = release_contract.expected_artifact_names(self.tag, **options)
+        self.assertEqual(len(names), 22)
+        for name in names:
+            (self.root / name).write_bytes(name.encode())
+        package = self.root / f"usque-tunnel-host-{self.tag}-windows-x86_64.utb"
+        self.assertTrue(package.exists())
+        package.write_bytes(bytes(256))
+        with self.assertRaises(release_contract.ContractError):
+            release_contract.verify_tunnel_package(package)
+
+        def verify(manifest: dict, **changes: str) -> None:
+            candidate = {"candidate_tag": self.tag, "candidate_commit": self.commit, **changes}
+            release_contract.verify_artifacts(
+                self.root, manifest, require_tunnel_hosts=True, **candidate
+            )
+
+        with (
+            patch.object(release_contract, "verify_linux_release", return_value="d" * 64),
+            patch.object(release_contract, "verify_tunnel_package") as check,
+        ):
+            args = self.root, self.tag, self.commit, "b" * 64, "c" * 64
+            manifest = release_contract.create_manifest(*args, **options)
+            self.assertEqual(check.call_count, 6)
+            (self.root / f"{package.name}.spdx.json").write_bytes(b"{}")
+            verify(manifest)
+            check.reset_mock()
+            for extra in (f"{package.name}.json", "usque-tunnel-host-other.utb.spdx.json"):
+                (self.root / extra).write_bytes(b"unlisted")
+                with self.assertRaises(release_contract.ContractError):
+                    verify(manifest)
+                (self.root / extra).unlink()
+            check.assert_not_called()
+            verify(manifest)
+            self.assertEqual(check.call_count, 6)
+            with self.assertRaises(release_contract.ContractError):
+                release_contract.verify_artifacts(self.root, manifest)
+            with self.assertRaises(release_contract.ContractError):
+                release_contract.verify_artifacts(self.root, manifest, require_tunnel_hosts=True)
+            for changes in ({"candidate_tag": "v0.0.1"}, {"candidate_commit": "e" * 40}):
+                with self.assertRaises(release_contract.ContractError):
+                    verify(manifest, **changes)
+            with patch.dict(manifest["signers"], tunnel_host_ed25519_public_key="f" * 64):
+                with self.assertRaises(release_contract.ContractError):
+                    verify(manifest)
+            with patch.dict(release_contract.artifact_index(manifest)[package.name], variant="x64"):
+                with self.assertRaises(release_contract.ContractError):
+                    verify(manifest)
+            package.write_bytes(b"x" * 256)
+            with self.assertRaises(release_contract.ContractError):
+                verify(manifest)
+            package.unlink()
+            with self.assertRaises(release_contract.ContractError):
+                verify(manifest)
+            with self.assertRaises(release_contract.ContractError):
+                release_contract.create_manifest(*args, **options)
+
+    def test_tunnel_host_checks_run_in_ci_without_secrets_or_uploads(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        workflows = root / ".github/workflows"
+        workflow = (workflows / "tunnel-host.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_call:\n  workflow_dispatch:\n\n", workflow)
+        ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/tunnel-host.yml", ci)
+        self.assertIn("CONNECTOR: ${{ needs.connector.result }}", ci)
+        self.assertIn('"$CONNECTOR"', ci)
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertIn("os: [linux, darwin, windows]", workflow)
+        self.assertIn("arch: [amd64, arm64]", workflow)
+        for forbidden in ("secrets.", "upload-artifact", ": write", "environment:", "pkeyutl"):
+            self.assertNotIn(forbidden, workflow)
+        build = (root / "companions/cloudflared/build.py").read_text(encoding="utf-8")
+        version = re.search(r'^TOOLCHAIN = "go([0-9.]+)"', build, re.MULTILINE)
+        self.assertIsNotNone(version)
+        assert version is not None
+        # Every job that builds a connector uses the compiler the builder pins.
+        for name in ("tunnel-host.yml", "linux.yml", "build.yml", "ci.yml", "release.yml"):
+            text = (workflows / name).read_text(encoding="utf-8")
+            jobs = re.split(r"(?m)^  (?=[a-z-]+:$)", text)
+            builders = [job for job in jobs if "cloudflared/build.py" in job]
+            self.assertTrue(builders, name)
+            for job in builders:
+                self.assertEqual(re.findall(r"go-version: '([0-9.]+)'", job), [version[1]], name)
+
+    def test_native_workflows_start_a_real_connector_in_the_engine_sandbox(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        component = root / "crates/usque-engine/src/tunnel_host/component.rs"
+        source = component.read_text(encoding="utf-8")
+        name = "a_real_connector_starts_inside_the_platform_sandbox"
+        self.assertIn(f"async fn {name}()", source)
+        for workflow in ("tunnel-host.yml", "linux.yml", "build.yml"):
+            text = (root / ".github/workflows" / workflow).read_text(encoding="utf-8")
+            self.assertIn(name, text, workflow)
+            self.assertIn("USQUE_TUNNEL_HOST_IMAGE", text, workflow)
+
     def test_artifact_tampering_is_rejected(self) -> None:
         manifest = release_contract.create_manifest(
             self.root, self.tag, self.commit, "b" * 64, "c" * 64
@@ -211,74 +321,104 @@ class ReleaseNotesContractTests(unittest.TestCase):
             "c" * 64,
         )
 
-    def test_checked_in_template_renders_bilingual_official_links(self) -> None:
+    def test_checked_in_template_renders_official_links_and_signers(self) -> None:
         rendered = self.render()
-
         self.assertNotIn("{{", rendered)
-        self.assertIn("Usque v9.8.7 official release", rendered)
+        self.assertIn("## Usque v9.8.7\n", rendered)
         self.assertIn("usque-v9.8.7-windows-x64-v2.exe", rendered)
         self.assertNotIn("usque-v9.8.7-windows-x64-v2.msi", rendered)
         self.assertIn("usque-v9.8.7-android-universal.apk", rendered)
         self.assertIn("`" + "b" * 64 + "`", rendered)
         self.assertIn("`" + "c" * 64 + "`", rendered)
-        self.assertLess(rendered.index("Download packages only"), rendered.index("请仅从此"))
+        self.assertIn("Download packages only", rendered)
+        self.assertIn("SHA256SUMS", rendered)
+        self.assertIn("release-manifest.json", rendered)
+        self.assertIn("security/advisories/new", rendered)
 
-    def test_release_notes_cover_user_visible_changes_since_previous_stable(self) -> None:
+    def test_release_notes_cover_changes_since_previous_stable(self) -> None:
         rendered = self.render()
-        main = rendered[: rendered.index("## Download / 下载")]
-        self.assertIn("official release", main)
-        self.assertIn("正式版发布", main)
-        self.assertNotIn("pre-release", main.lower())
+        main = rendered.split("## 📥 Downloads")[0]
         for phrase in (
-            "System-wide VPN on macOS",
-            "WARP endpoint subscriptions",
-            "Import and export WARP accounts",
-            "Per-app VPN and more routing rules",
-            "4,096 custom routing rules",
-            "More VPN Gate choices",
-            "quicker disconnects on Android when a network lookup stalls",
-            "macOS 系统级 VPN",
-            "WARP 端点订阅",
-            "导入和导出 WARP 账号",
-            "按应用选择 VPN，分流规则更多",
-            "4,096 条，并支持搜索",
-            "更多 VPN Gate 节点选择",
-            "减少 Android 在网络查询卡住时断开的等待",
+            "Choose a WARP exit country",
+            "Windows per-app routing",
+            "Choose a VPN Gate country",
+            "SOCKS5 UDP sessions survive idle periods",
+            "自选 WARP 出口国家或地区",
+            "Windows 新增分应用直连",
+            "VPN Gate 链式代理支持按国家选节点",
+            "修复 SOCKS5 UDP 会话空闲后失效的问题",
+            "v0.4.0 and earlier cannot read the new format",
         ):
             self.assertIn(phrase, main)
-        self.assertNotRegex(main.lower(), r"unverified|not tested|cannot prove")
-        self.assertIn("v0.3.5 无法直接读取 v9.8.7 保存的设置", rendered)
+        self.assertIn("/compare/v0.4.0...v9.8.7", rendered)
         self.assertIn("system-wide VPN (TUN)", rendered)
-        self.assertIn("not Apple-notarized", rendered)
-        self.assertIn("系统级 VPN（TUN）", rendered)
-        self.assertIn("apps excluded from the VPN are blocked from going online", rendered)
+        self.assertIn("Apple notarization is unavailable", rendered)
+        self.assertIn("Block connections without VPN", rendered)
+        self.assertIn("uses your current network for account setup", rendered)
 
-    def test_notes_preserve_download_badges_and_folded_bilingual_structure(self) -> None:
+    def test_english_notes_with_only_chinese_highlights_folded(self) -> None:
         rendered = self.render()
-        # Release-specific prose changes every release; assert only the structure.
-        headings = release_contract.RELEASE_NOTES_REQUIRED_HEADINGS
-        positions = [rendered.index(heading) for heading in headings]
-        self.assertEqual(positions, sorted(positions))
-        download_start = rendered.index("## Download / 下载")
+        self.assertEqual(
+            re.findall(r"^## .*", rendered, re.MULTILINE),
+            [
+                "## Usque v9.8.7",
+                "## ✨ Highlights",
+                "## 📥 Downloads",
+                "## 🔐 Verify before installing",
+                "## 💬 Feedback",
+            ],
+        )
+        intro, english = rendered.split("## ✨ Highlights")
+        english, rest = english.split("## 📥 Downloads")
+        english, chinese = english.split(
+            "<details>\n<summary>🇨🇳 中文版更新亮点（点击展开）</summary>"
+        )
+        self.assertTrue(chinese.strip().endswith("</details>"))
+        self.assertRegex(chinese, CJK)
+        self.assertNotRegex(intro + english + rest, CJK)
+        self.assertEqual(rendered.count("<details>"), 2)
+        self.assertEqual(rendered.count("</details>"), 2)
+        self.assertIn("<details>\n<summary>Connection behavior and privacy</summary>", rest)
+        self.assertLess(rest.index("</details>"), rest.index("## 🔐 Verify before installing"))
+
+    def test_rejects_broken_layouts_and_mismatched_translations(self) -> None:
+        text = self.template.read_text(encoding="utf-8")
+        # Keep layout checks independent of the current release's feature list.
+        start = text.index("## ✨ Highlights")
+        end = text.index("## 📥 Downloads")
+        text = (
+            text[:start]
+            + "## ✨ Highlights\n\n### Connections\n\n🌍 New option<br>\n🛠️ Fix\n\n"
+            + release_contract.CHINESE_HIGHLIGHTS
+            + "### 连接\n\n🌍 新选项<br>\n🛠️ 修复\n\n</details>\n\n"
+            + text[end:]
+        )
+        invalid = Path(self.temporary.name) / "invalid.md"
+        invalid.write_text(text, encoding="utf-8")
+        self.render(invalid)
+        for original, replacement in (
+            ("## ✨ Highlights", "## Highlights ✨"),
+            ("## 💬 Feedback", "## 💬 Feedback\n## 💬 Feedback"),
+            ("## 📥 Downloads", "## 📥 Downloads\n下载"),
+            ("<details>", "<details open>"),
+            ("</details>", ""),
+            ("🌍 ", "- "),
+            ("🌍 ", "🌐 "),
+            ("<br>\n🛠️", "\n🛠️"),
+            ("🌍 新选项", "🌍 English only"),
+            ("🌍 新选项<br>\n", ""),
+            ("🌍 新选项<br>\n", "🌍 新选项\n\n### 修复\n\n"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIn(original, text)
+                invalid.write_text(text.replace(original, replacement, 1), encoding="utf-8")
+                with self.assertRaises(release_contract.ContractError):
+                    self.render(invalid)
+
+    def test_notes_preserve_download_badges(self) -> None:
+        rendered = self.render()
+        download_start = rendered.index("## 📥 Downloads")
         download_end = rendered.index("\n<details>", download_start)
-        detail_tags = list(re.finditer(r"<details\b[^>]*>", rendered))
-        self.assertTrue(all(match.group() == "<details>" for match in detail_tags))
-        details = [match.start() for match in detail_tags]
-        closings = [match.start() for match in re.finditer("</details>", rendered)]
-        self.assertTrue(details)
-        self.assertEqual(len(details), len(closings))
-        for start, end in zip(details, closings, strict=True):
-            self.assertLess(download_end, start)
-            self.assertLess(start, end)
-            block = rendered[start:end]
-            summaries = re.findall(r"<summary>([^<]+)</summary>", block)
-            self.assertEqual(len(summaries), 1, block[:80])
-            english, separator, chinese = summaries[0].partition(" / ")
-            self.assertTrue(separator and english.strip(), summaries[0])
-            self.assertRegex(chinese, CJK)
-            self.assertNotRegex(english, CJK)
-        for start, end in zip(closings, details[1:], strict=False):
-            self.assertLess(start, end)
         download = rendered[download_start:download_end]
         expected = release_contract.expected_artifact_names(
             "v9.8.7", include_linux=True, include_macos=True
@@ -309,33 +449,6 @@ class ReleaseNotesContractTests(unittest.TestCase):
             self.assertTrue(url.endswith(".svg?raw=true"))
         self.assertIn("Android 8.0+ (API 26)", download)
         self.assertIn("Windows 10 2004+ (build 19041)", download)
-        lines = rendered.splitlines()
-        for index, line in enumerate(lines):
-            if line.startswith("- ") and " / " not in line:
-                self.assertTrue(lines[index + 1].startswith("  <br>"), line)
-                self.assertEqual(lines[index + 2], "", "Separate bilingual list items: " + line)
-
-    def test_version_summary_puts_each_english_paragraph_before_its_chinese(self) -> None:
-        rendered = self.render()
-        title = "## Usque v9.8.7 official release / Usque v9.8.7 正式版发布"
-        self.assertEqual(rendered.count(title), 1)
-        summary_start = rendered.index(title) + len(title)
-        summary = rendered[summary_start : rendered.index("## Highlights / 更新亮点")]
-        paragraphs = [part.strip() for part in summary.split("\n\n") if part.strip()]
-        self.assertTrue(paragraphs)
-        self.assertEqual(len(paragraphs) % 2, 0, paragraphs)
-        for english, chinese in zip(paragraphs[::2], paragraphs[1::2], strict=True):
-            self.assertTrue(english.startswith("Usque v9.8.7 "), english)
-            self.assertNotRegex(english, CJK)
-            self.assertTrue(chinese.startswith("Usque v9.8.7 "), chinese)
-            self.assertRegex(chinese, CJK)
-
-    def test_current_notes_describe_shipped_chain_features_without_retired_scanning(self) -> None:
-        rendered = self.render()
-        self.assertIn("Proton account setup uses your current network", rendered)
-        self.assertIn("Proton 账号设置使用当前网络", rendered)
-        self.assertNotRegex(rendered.lower(), r"endpoint scan|pause and resume|smaller downloads")
-        self.assertNotIn("端点扫描", rendered)
 
     def test_rejects_missing_or_unknown_template_tokens(self) -> None:
         invalid = Path(self.temporary.name) / "invalid.md"
@@ -348,6 +461,26 @@ class ReleaseNotesContractTests(unittest.TestCase):
 
         with self.assertRaises(release_contract.ContractError):
             self.render(invalid)
+
+    def test_reference_project_link_is_scoped_to_warp_credits(self) -> None:
+        author = "FrgfA4ftfzTdfyyyr5f6tESD3"
+        project = "warp-migration-engine-luajit"
+        url = f"https://github.com/{author}/{project}"
+        text = self.template.read_text(encoding="utf-8")
+        rendered = self.render()
+        self.assertEqual(rendered.count(url), 2)
+        self.assertEqual(rendered.count("[#228](https://github.com/Example/Usque/issues/228)"), 2)
+        invalid = Path(self.temporary.name) / "invalid-credit.md"
+        for change in (
+            text.replace(url, url + "/other", 1),
+            text.replace("### WARP exit regions", "### Other changes"),
+            text.replace("/issues/228", "/issues/229", 1),
+            text.replace(f"@{author}", "@other", 1),
+            text + f"\n[{project}]({url})\n",
+        ):
+            invalid.write_text(change, encoding="utf-8")
+            with self.assertRaises(release_contract.ContractError):
+                self.render(invalid)
 
     def test_rejects_links_outside_the_official_repository(self) -> None:
         invalid = Path(self.temporary.name) / "external.md"
@@ -376,6 +509,13 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIsNotNone(match, f"release workflow job is missing: {name}")
         assert match is not None
         return match.group(0)
+
+    def test_release_checks_curated_notes_before_signing_and_uses_only_rendered_body(self) -> None:
+        self.assertIn("-k ReleaseNotesContractTests", self.job("release-gate"))
+        publish = self.job("publish")
+        self.assertIn("render-release-notes", publish)
+        self.assertIn("generate_release_notes: false", publish)
+        self.assertIn("body_path: ${{ runner.temp }}/release-notes.md", publish)
 
     def test_protected_validation_requires_a_private_repository_and_opt_in(self) -> None:
         for name in (
@@ -430,16 +570,51 @@ class ReleaseWorkflowPolicyTests(unittest.TestCase):
         self.assertIn("needs: stage-candidate", publish)
         self.assertNotIn("protected-reliability-summary", publish)
         self.assertIn(
-            "sha256sum -- *.exe *.msi *.apk *.AppImage *.deb *.rpm *.dmg *.manifest.json *.manifest.json.sig > SHA256SUMS",
+            "sha256sum -- *.exe *.msi *.apk *.AppImage *.deb *.rpm *.dmg *.utb *.manifest.json *.manifest.json.sig > SHA256SUMS",
             publish,
         )
-        self.assertIn('wc -l)" -eq 38', publish)
-        self.assertIn("verify-artifacts --require-macos", publish)
+        self.assertIn('wc -l)" -eq 50', publish)
         stage = self.job("stage-candidate")
-        self.assertIn("--include-linux --include-macos", stage)
+        self.assertIn("--include-linux --include-macos --include-tunnel-hosts", stage)
+        for job in (stage, publish):
+            self.assertIn("verify-artifacts --require-macos --require-tunnel-hosts", job)
+            self.assertIn(
+                '--candidate-tag "$RELEASE_TAG" --candidate-commit "$GITHUB_SHA"',
+                job,
+            )
+            self.assertIn("-o -name '*.utb'", job)
         self.assertIn("--predicate-type https://slsa.dev/provenance/v1", stage)
         for arch in ("arm64", "x86_64"):
             self.assertIn("macos-" + arch + ".dmg.spdx.json", stage)
+        for name in release_contract.expected_artifact_names(
+            "v1.2.3", include_linux=True, include_macos=True, include_tunnel_hosts=True
+        ):
+            staged = name.replace("v1.2.3", "${{ env.RELEASE_TAG }}")
+            self.assertIn(f"subject-path: ${{{{ runner.temp }}}}/candidate/{staged}\n", stage)
+            self.assertIn(f"/candidate/{staged}.spdx.json\n", stage)
+
+    def test_connector_headers_are_signed_after_the_platform_images(self) -> None:
+        connector = self.job("connector")
+        self.assertIn("needs: [windows, android, linux, macos]", connector)
+        self.assertIn("environment: release-signing", connector)
+        self.assertIn("pattern: usque-connector-*", connector)
+        self.assertIn("trap 'rm -f -- \"$key\"' EXIT", connector)
+        self.assertIn("name: usque-release-connector", connector)
+        self.assertNotIn(": write", connector)
+        self.assertIn("macos, connector]", self.job("stage-candidate"))
+        windows, macos = self.job("windows"), self.job("macos")
+        for job in (windows, macos):
+            self.assertNotIn("LINUX_SIGNING_KEY", job)
+            self.assertIn("name: usque-connector-", job)
+        # Building the connector must not see the Windows signing identity.
+        build = windows.split("- name: Build the Cloudflare Tunnel connector", 1)[1]
+        build = build.split("- name:", 1)[0]
+        self.assertIn('WINDOWS_SIGNING_PFX_BASE64: ""', build)
+        self.assertIn('WINDOWS_SIGNING_PFX_PASSWORD: ""', build)
+        self.assertLess(
+            windows.index("signed connector did not start"),
+            windows.index("name: usque-connector-windows"),
+        )
 
     def test_signing_batch_retains_per_platform_protection_and_separate_publish(self) -> None:
         for name in ("windows", "android", "macos"):
@@ -540,15 +715,15 @@ class ReleaseVersionContractTests(unittest.TestCase):
             "import 'en.dart';\nimport 'zh_cn.dart';\n", encoding="utf-8"
         )
         (self.root / "Cargo.toml").write_text(
-            '[workspace]\n[workspace.package]\nversion = "0.4.0"\n',
+            '[workspace]\n[workspace.package]\nversion = "0.4.1"\n',
             encoding="utf-8",
         )
         (self.root / "apps" / "usque_gui" / "pubspec.yaml").write_text(
-            "name: usque\nversion: 0.4.0+33\n", encoding="utf-8"
+            "name: usque\nversion: 0.4.1+34\n", encoding="utf-8"
         )
         for name in ("en.dart", "zh_cn.dart"):
             (self.locale_directory / name).write_text(
-                "const catalog = <String, String>{\n  'app_version': 'Usque 0.4.0',\n};\n",
+                "const catalog = <String, String>{\n  'app_version': 'Usque 0.4.1',\n};\n",
                 encoding="utf-8",
             )
         self.workflow_path = self.root / ".github" / "workflows" / "release.yml"
@@ -556,10 +731,10 @@ class ReleaseVersionContractTests(unittest.TestCase):
             "on:\n"
             "  push:\n"
             "    tags:\n"
-            '      - "v0.4.0"\n'
+            '      - "v0.4.1"\n'
             "env:\n"
-            "  RELEASE_TAG: v0.4.0\n"
-            '  ANDROID_VERSION_CODE: "33"\n',
+            "  RELEASE_TAG: v0.4.1\n"
+            '  ANDROID_VERSION_CODE: "34"\n',
             encoding="utf-8",
         )
 
@@ -567,17 +742,17 @@ class ReleaseVersionContractTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_accepts_consistent_release_version_surfaces(self) -> None:
-        release_contract.verify_release_version(self.root, "v0.4.0", 33)
+        release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_accepts_supplemental_feature_translations(self) -> None:
         (self.locale_directory / "network_quality.dart").write_text(
             "const quality = <String, String>{\n  'nq_range': 'Range',\n};\n",
             encoding="utf-8",
         )
-        release_contract.verify_release_version(self.root, "v0.4.0", 33)
+        release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_supplemental_version_overrides(self) -> None:
-        for version in ("0.4.0", "0.2.1"):
+        for version in ("0.4.1", "0.2.1"):
             with self.subTest(version=version):
                 (self.locale_directory / "network_quality.dart").write_text(
                     "const quality = <String, String>{\n"
@@ -586,16 +761,16 @@ class ReleaseVersionContractTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with self.assertRaisesRegex(release_contract.ContractError, "network_quality.dart"):
-                    release_contract.verify_release_version(self.root, "v0.4.0", 33)
+                    release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_missing_or_duplicate_registered_locale_versions(self) -> None:
-        for entries in ("", "  'app_version': 'Usque 0.4.0',\n" * 2):
+        for entries in ("", "  'app_version': 'Usque 0.4.1',\n" * 2):
             with self.subTest(entries=entries):
                 (self.locale_directory / "en.dart").write_text(
                     "const catalog = <String, String>{\n" + entries + "};\n", encoding="utf-8"
                 )
                 with self.assertRaisesRegex(release_contract.ContractError, "en.dart"):
-                    release_contract.verify_release_version(self.root, "v0.4.0", 33)
+                    release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_inline_supplemental_version_overrides(self) -> None:
         for quote in ("'", '"'):
@@ -607,17 +782,17 @@ class ReleaseVersionContractTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with self.assertRaisesRegex(release_contract.ContractError, "network_quality.dart"):
-                    release_contract.verify_release_version(self.root, "v0.4.0", 33)
+                    release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_missing_registered_locale(self) -> None:
         (self.locale_directory / "en.dart").unlink()
         with self.assertRaisesRegex(release_contract.ContractError, "en.dart"):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_missing_catalog_registry(self) -> None:
         (self.locale_directory / "catalogs.dart").unlink()
         with self.assertRaisesRegex(release_contract.ContractError, "catalogs.dart"):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_empty_duplicate_or_unsupported_catalog_imports(self) -> None:
         for imports in (
@@ -629,25 +804,25 @@ class ReleaseVersionContractTests(unittest.TestCase):
             with self.subTest(imports=imports):
                 (self.locale_directory / "catalogs.dart").write_text(imports, encoding="utf-8")
                 with self.assertRaises(release_contract.ContractError):
-                    release_contract.verify_release_version(self.root, "v0.4.0", 33)
+                    release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_cargo_or_flutter_version_drift(self) -> None:
+        (self.root / "Cargo.toml").write_text(
+            '[workspace]\n[workspace.package]\nversion = "0.4.2"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(release_contract.ContractError):
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
+
         (self.root / "Cargo.toml").write_text(
             '[workspace]\n[workspace.package]\nversion = "0.4.1"\n',
             encoding="utf-8",
         )
-        with self.assertRaises(release_contract.ContractError):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
-
-        (self.root / "Cargo.toml").write_text(
-            '[workspace]\n[workspace.package]\nversion = "0.4.0"\n',
-            encoding="utf-8",
-        )
         (self.root / "apps" / "usque_gui" / "pubspec.yaml").write_text(
-            "name: usque\nversion: 0.4.1+33\n", encoding="utf-8"
+            "name: usque\nversion: 0.4.2+34\n", encoding="utf-8"
         )
         with self.assertRaises(release_contract.ContractError):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
     def test_rejects_locale_or_workflow_version_drift(self) -> None:
         locale = self.root / "apps" / "usque_gui" / "lib" / "core" / "l10n" / "en.dart"
@@ -656,20 +831,20 @@ class ReleaseVersionContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         with self.assertRaises(release_contract.ContractError):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
         locale.write_text(
-            "const catalog = <String, String>{\n  'app_version': 'Usque 0.4.0',\n};\n",
+            "const catalog = <String, String>{\n  'app_version': 'Usque 0.4.1',\n};\n",
             encoding="utf-8",
         )
         self.workflow_path.write_text(
             self.workflow_path.read_text(encoding="utf-8").replace(
-                "RELEASE_TAG: v0.4.0", "RELEASE_TAG: v0.4.1"
+                "RELEASE_TAG: v0.4.1", "RELEASE_TAG: v0.4.2"
             ),
             encoding="utf-8",
         )
         with self.assertRaises(release_contract.ContractError):
-            release_contract.verify_release_version(self.root, "v0.4.0", 33)
+            release_contract.verify_release_version(self.root, "v0.4.1", 34)
 
 
 if __name__ == "__main__":

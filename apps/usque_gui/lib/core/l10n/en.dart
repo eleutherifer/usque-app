@@ -2,6 +2,20 @@
 const Map<String, String> kEnCatalog = <String, String>{
   'dns_doh_url': 'DoH URL',
   'dns_invalid_doh_url': 'Enter a valid HTTPS DNS URL',
+  'zt_mesh_inbound': 'Allow incoming WARP-to-WARP connections',
+  'zt_mesh_hint': 'Default Mesh IP ranges only. Apply to reconnect.',
+  'zt_mesh_warning':
+      'Other devices in your organization may reach services on this device through Cloudflare, including via TCP, UDP and ping. Check your firewall and organization policies first.',
+  'zt_private_title': 'Zero Trust private network',
+  'zt_private_help':
+      'For this account, enter one private CIDR or a domain suffix and private DNS IP per line. Clear to disable. Private queries never fall back to public DNS.',
+  'zt_private_requires':
+      'Requires VPN, CONNECT-IP and Kill Switch. DNS and proxy DNS must go through the tunnel. Turn off Chain proxy.',
+  'zt_mesh_status': 'Device IP · Cloudflare Mesh reachability unverified',
+  'warp_exit_ip': 'WARP exit IP version',
+  'dual_stack': 'Dual stack (IPv4 and IPv6)',
+  'warp_exit_ip_hint':
+      'Applies only to the WARP exit. Endpoint preferences, direct connections and chain proxy exits stay unchanged.',
   'warp_dns_type': 'WARP DNS',
   'warp_dns_bootstrap_optional': 'Optional',
   'warp_dns_plain': 'Plain DNS',
@@ -10,6 +24,8 @@ const Map<String, String> kEnCatalog = <String, String>{
   'warp_dns_invalid_name': 'Enter a server name',
   'warp_dns_invalid_path': 'Enter a valid path',
   'warp_dns_invalid_bootstrap': 'Enter 1–8 IP addresses',
+  'warp_dns_ipv4_required':
+      'IPv4-only WARP needs at least one IPv4 DNS address.',
 
   'disable_quic': "Disable QUIC",
   'disable_quic_managed': 'Automatically managed by this connection',
@@ -18,6 +34,8 @@ const Map<String, String> kEnCatalog = <String, String>{
   'disable_quic_unsupported':
       'QUIC blocking is unavailable right now. Restart Usque; if it is still unavailable, check for updates in Settings.',
   'technical_details': 'Technical details',
+  'diag_skip_unobserved':
+      'This check needs data the current session did not provide.',
   'diag_skip_disconnected': 'Connect to run this check.',
   'diag_skip_disabled': 'This feature is turned off.',
   'diag_skip_unsupported': 'This check is unavailable on this device.',
@@ -39,6 +57,8 @@ const Map<String, String> kEnCatalog = <String, String>{
   'tray_connect_profile': 'Connect current account',
   'tray_disconnect_profile': 'Disconnect current account',
   'tray_disconnect_exit': 'Disconnect and Exit',
+  'notice_session_ended':
+      'Usque lost contact with its background process and the connection ended. Select Connect to try again.',
   'notice_connection_interrupted':
       'The connection was interrupted. Usque is trying to restore it.',
   'notice_connection_failed':
@@ -356,7 +376,7 @@ const Map<String, String> kEnCatalog = <String, String>{
       'Check connection problems, export logs and manage local data.',
   'engine_status': 'Connection information',
   'version': 'Version',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Local logs',
   'export_diagnostics': 'Export diagnostic bundle',
   'diagnostics_saved': 'Diagnostic bundle saved to',
@@ -462,6 +482,8 @@ const Map<String, String> kEnCatalog = <String, String>{
   'diag_summary_passed': 'Passed {count}',
   'diag_summary_warnings': 'Warnings {count}',
   'diag_summary_failed': 'Failed {count}',
+  'diag_physical_inferred':
+      'Usque inferred a network path from the connection. It could not check the physical interface directly. If the connection works, no action is needed.',
   'diag_summary_skipped': 'Skipped {count}',
   'diag_check_results': 'Check results',
   'diag_check_results_empty': 'Start diagnostics to check your connection.',
@@ -676,4 +698,61 @@ const Map<String, String> kEnCatalog = <String, String>{
       "Ad-blocking rules are unavailable. Connections and custom rules remain available.",
   "routing_pending": "Downloaded rules apply after reconnecting.",
   'routing_current': "Current connection",
+  'tunnelIntro':
+      "Share a local service or private network through Cloudflare. Sharing stops when you quit Usque.",
+  'tunnelInstall': "Download signed connector",
+  'tunnelImport': "Import signed connector",
+  'tunnelPath': "Local package path",
+  'tunnelMissing': "Connector not downloaded",
+  'tunnelHost': "New host",
+  'tunnelPrivate': "Private network",
+  'tunnelPublic': "Public website",
+  'tunnelAccess': "Website with Cloudflare Access",
+  'tunnelManaged': "Create dedicated Cloudflare resources",
+  'tunnelExisting': "Use an existing tunnel",
+  'tunnelRules': "One rule per line · CIDR TCP/UDP port or range",
+  'tunnelOrigin': "Local IP and port",
+  'tunnelTeam': "Team name",
+  'tunnelEmails': "Allowed emails, separated by commas",
+  'tunnelEgress': "Connection to Cloudflare",
+  'tunnelPhysical': "Physical network · port 7844",
+  'tunnelWarp': "Through WARP only",
+  'tunnelReview': "Review sharing",
+  'tunnelConfirm':
+      "Only approved local destinations will be reachable. People with access can interact with these services.",
+  'tunnelWarnPublic':
+      "Anyone on the Internet can reach this website without signing in.",
+  'tunnelWarnPrivate':
+      "Other devices in your organization may reach these ports. Check your Gateway policies.",
+  'tunnelWarnAccess':
+      "Only the listed email addresses with valid Cloudflare Access credentials are allowed.",
+  'tunnelCreate': "Create cloud resources",
+  'tunnelRemove': "Delete cloud resources",
+  'tunnelStopAll': "Stop all sharing",
+  'tunnelVerifiedAbsent':
+      'I checked Cloudflare and confirmed the resource above is absent. Clear its record if the next check also finds nothing.',
+  'tunnelRemoveWarn':
+      "Delete the Cloudflare resources created for this host? Stopping sharing alone keeps them.",
+  'tunnelFailed': "Sharing unavailable. Review the settings and network.",
+  'tunnelInvalid': 'Check the required fields and their format.',
+  'tunnelSecret':
+      "Stored in your system credential vault. Leave blank to reuse.",
+  'tunnelTemporary': "Used once and never saved.",
+  'tunnelOnline': "Connector online",
+  'tunnelUnverified': "External access unverified",
+  'tunnelLocal': "Local service reached",
+  'tunnelRunning': "Active shares",
+  'tunnelStopped': "Stopped",
+  'tunnelStart': "Start sharing",
+  'tunnelStop': "Stop sharing",
+  'tunnelPending': "Waiting for Cloudflare",
+  'tunnelRecovery': "Cloud resources need review",
+  'tunnelExit': "Keep Usque running in the tray to continue sharing.",
+  'tunnelAcknowledge': "I understand who can access this service.",
+  'tunnelOffline': "Save without starting",
+  'tunnelDelete': "Delete host",
+  'tunnelDeleteWarn': "Remove the host and its saved token from this device?",
+  'tunnelAddress': 'Public hostname',
+  'tunnelName': 'Name',
+  'tunnelUnknown': "Unavailable on this version of Usque",
 };

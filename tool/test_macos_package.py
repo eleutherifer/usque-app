@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import plistlib
 import struct
@@ -10,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import macos_dmg
 import macos_package
 import macos_release
 
@@ -109,6 +111,41 @@ class MacOSPackageTests(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "Incorrect macOS signing certificate"),
         ):
             macos_release.verify_signature(Path("fixture.dmg"), "f" * 64)
+
+    def test_connector_is_signed_with_the_pinned_identity_before_it_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "connector"
+            write(source, macho())
+            leaf = b"release certificate"
+
+            def codesign(arguments):
+                events.append(arguments[1])
+                if arguments[1] == "--force":
+                    self.assertEqual(arguments[2:5], ["--sign", "id", "--timestamp=none"])
+                    self.assertIn("runtime", arguments)
+                    self.assertIn(macos_package.IDENTIFIER + ".tunnel-host", arguments)
+                if arguments[1] == "--display":
+                    prefix = arguments[2].removeprefix("--extract-certificates=")
+                    Path(prefix + "0").write_bytes(leaf)
+                return ""
+
+            def sign(arch, fingerprint):
+                return macos_release.sign_connector(
+                    source, arch, root / "out", root / "kc", "id", fingerprint
+                )
+
+            with patch.object(macos_release, "run", side_effect=codesign):
+                events = []
+                signed = sign("arm64", hashlib.sha256(leaf).hexdigest())
+                self.assertEqual(events, ["--force", "--verify", "--display"])
+                self.assertEqual(signed.name, "usque-connector-macos-arm64")
+                self.assertEqual(signed.read_bytes(), source.read_bytes())
+                signed.unlink()
+                for arch, fingerprint in (("arm64", "f" * 64), ("x86_64", "f" * 64)):
+                    with self.assertRaises(ValueError):
+                        sign(arch, fingerprint)
+                self.assertEqual(list((root / "out").iterdir()), [])
 
     def test_symlink_capability_guard_skips_permission_errors_only(self) -> None:
         with patch.object(Path, "symlink_to", side_effect=PermissionError(errno.EPERM, "denied")):
@@ -541,42 +578,108 @@ class MacOSPackageTests(unittest.TestCase):
             name = macos_package.artifact_name("0.3.3", "arm64")
             previous = output / name
             previous.write_bytes(b"previous image")
-            operations = []
+            inspected = []
+
+            def image(volume, target, volume_name, image_format, *, inspect_app):
+                # Only the app is staged: no notice file joins the installer window.
+                self.assertEqual([path.name for path in volume.iterdir()], ["Usque.app"])
+                self.assertEqual(volume_name, "Usque Development 0.3.3 arm64")
+                self.assertEqual(image_format, "ULMO")
+                target.write_bytes(b"new image")
+                inspect_app(target.parent / "mounted/Usque.app")
+                if failing:
+                    raise subprocess.CalledProcessError(1, ["hdiutil", "verify", target])
 
             def tool(arguments, **_):
-                if (
-                    arguments[:4] == ["diskutil", "image", "create", "from"]
-                    and arguments[-1] == "--help"
-                ):
-                    return "--volumeName" if modern else ""
-                if arguments[:2] == ["hdiutil", "verify"]:
-                    operations.append("verify")
-                    raise subprocess.CalledProcessError(1, arguments)
-                if arguments[0] in ("hdiutil", "diskutil"):
-                    operations.append(arguments[0])
-                    flag = "--format" if modern else "-format"
-                    self.assertEqual(arguments[arguments.index(flag) + 1], "ULMO")
-                    volume = Path(
-                        arguments[-2] if modern else arguments[arguments.index("-srcfolder") + 1]
-                    )
-                    self.assertEqual((volume / "Applications").readlink(), Path("/Applications"))
-                    self.assertTrue((volume / "Usque.app").is_dir())
-                    Path(arguments[-1]).write_bytes(b"new image")
+                if arguments[:4] == ["codesign", "--verify", "--strict", "--deep"]:
+                    inspected.append(Path(arguments[4]).parent.name)
                 return ""
 
-            for modern in (False, True):
+            for failing in (True, False):
                 with (
-                    self.subTest(modern=modern),
+                    self.subTest(failing=failing),
                     patch.object(macos_package, "run", side_effect=tool),
+                    patch.object(macos_dmg, "create_disk_image", side_effect=image),
                 ):
-                    operations.clear()
-                    with self.assertRaises(subprocess.CalledProcessError):
-                        macos_package.package(
+                    inspected.clear()
+                    if failing:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            macos_package.package(
+                                source, engine, prototype, output, "arm64", "0.3.3", "29"
+                            )
+                        self.assertEqual(previous.read_bytes(), b"previous image")
+                        self.assertFalse((output / "Usque.app").exists())
+                    else:
+                        manifest = macos_package.package(
                             source, engine, prototype, output, "arm64", "0.3.3", "29"
                         )
-                    self.assertEqual(operations, ["diskutil" if modern else "hdiutil", "verify"])
-                    self.assertEqual(previous.read_bytes(), b"previous image")
-                    self.assertFalse((output / "Usque.app").exists())
+                        self.assertEqual(previous.read_bytes(), b"new image")
+                        self.assertEqual(
+                            manifest["artifact"]["sha256"], macos_package.digest(previous)
+                        )
+                        self.assertTrue((output / "Usque.app").is_dir())
+                    # Assembly verifies the staged app; the image check verifies its copy.
+                    self.assertEqual(inspected, ["volume", "mounted"])
+
+    def test_release_image_rechecks_identity_on_the_shipped_app_before_signing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "source/Usque.app"
+            app.mkdir(parents=True)
+            (app / "marker").write_text("built", encoding="utf-8")
+            events = []
+
+            def label(path: Path) -> str:
+                return "image" if path.suffix == ".dmg" else path.parent.name
+
+            def image(volume, target, volume_name, image_format, *, inspect_app):
+                self.assertEqual([path.name for path in volume.iterdir()], ["Usque.app"])
+                self.assertEqual((volume_name, image_format), ("Usque", "ULMO"))
+                events.append("image")
+                inspect_app(root / "mounted" / "Usque.app")
+                target.write_bytes(b"image")
+
+            def tool(arguments, **_):
+                events.append(" ".join(str(value) for value in arguments[:2]))
+                return ""
+
+            with (
+                patch.object(macos_dmg, "require_layout_libraries"),
+                patch.object(macos_dmg, "create_disk_image", side_effect=image),
+                patch.object(macos_release, "run", side_effect=tool),
+                patch.object(macos_release, "sign_app"),
+                patch.object(macos_release, "macho_files", return_value=[]),
+                patch.object(
+                    macos_release,
+                    "check_source",
+                    side_effect=lambda candidate, *_: (
+                        events.append(f"check {label(candidate)}") or "usque-v0.4.1-macos-arm64.dmg"
+                    ),
+                ),
+                patch.object(
+                    macos_release,
+                    "verify_signature",
+                    side_effect=lambda path, _: events.append(f"identity {label(path)}"),
+                ),
+            ):
+                macos_release.create_image(
+                    app, "arm64", "v0.4.1", "34", root / "out", root / "kc", "id", "f" * 64
+                )
+            self.assertEqual(
+                events,
+                [
+                    "check source",
+                    "check volume",
+                    "identity volume",
+                    "image",
+                    "check mounted",
+                    "identity mounted",
+                    "codesign --sign",
+                    "hdiutil verify",
+                    "identity image",
+                ],
+            )
+            self.assertEqual((root / "out/usque-v0.4.1-macos-arm64.dmg").read_bytes(), b"image")
 
 
 if __name__ == "__main__":

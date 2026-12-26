@@ -194,6 +194,12 @@ impl Node {
         Ok(())
     }
 }
+/// Where the server in use is, for the local interface. Never which one it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeLocation {
+    pub country: String,
+    pub city: String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SelectedNode {
     pub metadata: Node,
@@ -300,6 +306,10 @@ pub struct AccountSummary {
 }
 #[derive(Default, Serialize)]
 pub struct Response {
+    /// Deduplicated Smart inventory for the account list, without credential
+    /// material or an unbounded export of logical server IDs.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub region_counts: std::collections::BTreeMap<String, usize>,
     pub job: Option<Job>,
     pub profiles: Vec<AccountSummary>,
     pub error: Option<String>,

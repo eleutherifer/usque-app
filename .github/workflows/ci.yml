@@ -57,16 +57,32 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12.10'
+      - name: Install locked disk-image window layout dependencies
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r tool/macos_dmg_requirements.lock
       - name: Check native signing and keychain cleanup before the full build
         timeout-minutes: 3
         run: bash tool/sign_macos_release.sh "$ARCH" fixture fixture-probe
       - run: bash tool/build_macos_release_app.sh "$ARCH"
+      - name: Install Go for the Cloudflare Tunnel connector
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build the Cloudflare Tunnel connector
+        run: python3 companions/cloudflared/build.py build --output "$RUNNER_TEMP/connector"
       - name: Exercise signing and verify the native DMG without release credentials
         timeout-minutes: 10
         run: |
           set -euo pipefail
           version=$(sed -nE 's/^version: ([^+]+)\+[0-9]+$/\1/p' apps/usque_gui/pubspec.yaml)
           bash tool/sign_macos_release.sh "$ARCH" "v$version" fixture
+
+  connector:
+    name: Cloudflare Tunnel connector
+    needs: promotion
+    if: *run-ci
+    uses: ./.github/workflows/tunnel-host.yml
 
   linux:
     name: Linux desktop and six package contracts
@@ -142,9 +158,9 @@ jobs:
 
       - name: Test pinned quiche recovery and BBRv3 independently
         run: |
-          cargo test --manifest-path third_party/quiche-0.30.1/Cargo.toml --locked --lib
-          cargo test --manifest-path third_party/quiche-0.30.1/Cargo.toml --locked --lib --features qlog recovery::gcongestion::bbr3::
-          cargo test --manifest-path third_party/quiche-0.30.1/Cargo.toml --locked --lib --features congestion_window_unchecked_available bbr3_and_unchecked_keep_independent_recovery
+          cargo test --manifest-path third_party/quiche-0.30.2/Cargo.toml --locked --lib
+          cargo test --manifest-path third_party/quiche-0.30.2/Cargo.toml --locked --lib --features qlog recovery::gcongestion::bbr3::
+          cargo test --manifest-path third_party/quiche-0.30.2/Cargo.toml --locked --lib --features congestion_window_unchecked_available bbr3_and_unchecked_keep_independent_recovery
 
       - name: Test pinned userspace TCP patches independently
         run: |
@@ -546,22 +562,23 @@ jobs:
         with:
           python-version: "3.12.14"
 
-      - name: Install locked offline PoC test dependencies
+      - name: Install locked offline test dependencies
         run: |
           sudo apt-get update
           sudo apt-get install --yes nodejs desktop-file-utils
           test -x /usr/bin/node
-          python -m pip install --require-hashes --only-binary=:all: -r tool/proton_poc/requirements.lock
+          python -m pip install --require-hashes --only-binary=:all: \
+            -r tool/proton_poc/requirements.lock -r tool/macos_dmg_requirements.lock
 
       - name: Test fail-closed artifact contract
         run: python -m unittest discover -s tool -p "test_*.py" -v
 
-      - name: Verify v0.4.0 release version contract
+      - name: Verify v0.4.1 release version contract
         run: |
           python tool/release_contract.py verify-version \
             --root . \
-            --tag v0.4.0 \
-            --android-version-code 33
+            --tag v0.4.1 \
+            --android-version-code 34
 
   windows-installer-authoring:
     name: MSI authoring (${{ matrix.arch }})
@@ -625,6 +642,7 @@ jobs:
       - macos-package
       - windows-installer-authoring
       - linux
+      - connector
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -644,6 +662,7 @@ jobs:
           MACOS_PACKAGE: ${{ needs.macos-package.result }}
           WINDOWS_AUTHORING: ${{ needs.windows-installer-authoring.result }}
           LINUX: ${{ needs.linux.result }}
+          CONNECTOR: ${{ needs.connector.result }}
         run: |
           set -euo pipefail
           expected=success
@@ -663,6 +682,7 @@ jobs:
             "$RELEASE_CONTRACT" \
             "$MACOS_PACKAGE" \
             "$LINUX" \
+            "$CONNECTOR" \
             "$WINDOWS_AUTHORING"; do
             test "$result" = "$expected"
           done

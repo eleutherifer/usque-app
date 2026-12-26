@@ -2,6 +2,21 @@
 const Map<String, String> kFrCatalog = <String, String>{
   'dns_doh_url': 'URL DoH',
   'dns_invalid_doh_url': 'Saisissez une URL HTTPS DNS valide',
+  'zt_mesh_inbound': 'Autoriser les connexions WARP-to-WARP entrantes',
+  'zt_mesh_hint':
+      'Plages IP Mesh par défaut uniquement. La connexion redémarre après application.',
+  'zt_mesh_warning':
+      'D’autres appareils de votre organisation peuvent accéder aux services de cet appareil via Cloudflare avec TCP, UDP et ping. Vérifiez le pare-feu et les règles de votre organisation.',
+  'zt_private_title': 'Réseau privé Zero Trust',
+  'zt_private_help':
+      'Pour ce compte, saisissez par ligne un CIDR privé ou un suffixe de domaine suivi de l’IP du DNS privé. Effacez tout pour désactiver. Aucun repli vers un DNS public.',
+  'zt_private_requires':
+      'Nécessite le VPN, CONNECT-IP et Kill Switch. Le DNS et le DNS du proxy doivent passer par le tunnel. Désactivez le proxy en chaîne.',
+  'zt_mesh_status': 'IP de l’appareil · Accès via Cloudflare Mesh non vérifié',
+  'warp_exit_ip': 'Version IP de sortie de WARP',
+  'dual_stack': 'Double pile (IPv4 et IPv6)',
+  'warp_exit_ip_hint':
+      'Ce choix ne concerne que la sortie WARP. Les préférences du point de terminaison, les connexions directes et la sortie du proxy en chaîne restent inchangées.',
   'warp_dns_type': 'DNS WARP',
   'warp_dns_bootstrap_optional': 'Facultatif',
   'warp_dns_plain': 'DNS classique',
@@ -10,6 +25,8 @@ const Map<String, String> kFrCatalog = <String, String>{
   'warp_dns_invalid_name': 'Saisissez le nom du serveur',
   'warp_dns_invalid_path': 'Saisissez un chemin valide',
   'warp_dns_invalid_bootstrap': 'Saisissez 1 à 8 adresses IP',
+  'warp_dns_ipv4_required':
+      'En mode IPv4 uniquement, WARP exige au moins une adresse DNS IPv4.',
 
   'disable_quic': "Désactiver QUIC",
   'disable_quic_managed': 'Géré automatiquement par cette connexion',
@@ -18,6 +35,8 @@ const Map<String, String> kFrCatalog = <String, String>{
   'disable_quic_unsupported':
       'Le blocage de QUIC est indisponible pour le moment. Redémarrez Usque ; s’il reste indisponible, recherchez une mise à jour dans Paramètres.',
   'technical_details': 'Détails techniques',
+  'diag_skip_unobserved':
+      'Les données nécessaires à cette vérification étaient indisponibles pour cette session.',
   'diag_skip_disconnected': 'Connectez-vous pour effectuer cette vérification.',
   'diag_skip_disabled': 'Cette fonction est désactivée.',
   'diag_skip_unsupported':
@@ -42,6 +61,8 @@ const Map<String, String> kFrCatalog = <String, String>{
   'tray_connect_profile': 'Connecter le compte actuel',
   'tray_disconnect_profile': 'Déconnecter le compte actuel',
   'tray_disconnect_exit': 'Déconnecter et quitter',
+  'notice_session_ended':
+      'Usque a perdu le contact avec le processus en arrière-plan. La connexion a été interrompue. Sélectionnez « Se connecter » pour réessayer.',
   'notice_connection_interrupted':
       'La connexion a été interrompue. Usque tente de la rétablir.',
   'notice_connection_failed':
@@ -371,7 +392,7 @@ const Map<String, String> kFrCatalog = <String, String>{
       'Vérifiez les problèmes de connexion, exportez les journaux et gérez les données locales.',
   'engine_status': 'Informations de connexion',
   'version': 'Version',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Journaux locaux',
   'export_diagnostics': 'Exporter l’archive de diagnostic',
   'diagnostics_saved': 'Archive de diagnostic enregistrée dans',
@@ -480,6 +501,8 @@ const Map<String, String> kFrCatalog = <String, String>{
   'diag_summary_passed': 'Réussis {count}',
   'diag_summary_warnings': 'Avertissements {count}',
   'diag_summary_failed': 'Échecs {count}',
+  'diag_physical_inferred':
+      'Usque a déduit le chemin réseau de la connexion sans vérifier directement l’interface physique. Si la connexion fonctionne, aucune action n’est nécessaire.',
   'diag_summary_skipped': 'Ignorés {count}',
   'diag_check_results': 'Résultats des contrôles',
   'diag_check_results_empty':
@@ -701,4 +724,63 @@ const Map<String, String> kFrCatalog = <String, String>{
       "Les règles de blocage des publicités sont indisponibles. Les connexions et règles personnalisées restent disponibles.",
   "routing_pending": "Les règles téléchargées s’appliquent après reconnexion.",
   'routing_current': "Connexion actuelle",
+  'tunnelIntro':
+      "Partagez un service local ou un réseau privé via Cloudflare. Le partage s’arrête lorsque vous quittez Usque.",
+  'tunnelInstall': "Télécharger le connecteur signé",
+  'tunnelImport': "Importer le connecteur signé",
+  'tunnelPath': "Chemin du paquet local",
+  'tunnelMissing': "Connecteur non téléchargé",
+  'tunnelHost': "Nouvel hôte",
+  'tunnelPrivate': "Réseau privé",
+  'tunnelPublic': "Site web public",
+  'tunnelAccess': "Site web avec Cloudflare Access",
+  'tunnelManaged': "Créer des ressources Cloudflare dédiées",
+  'tunnelExisting': "Utiliser un tunnel existant",
+  'tunnelRules': "Une règle par ligne · CIDR TCP/UDP port ou plage de ports",
+  'tunnelOrigin': "IP et port locaux",
+  'tunnelTeam': "Nom de l’équipe",
+  'tunnelEmails': "Adresses e-mail autorisées, séparées par des virgules",
+  'tunnelEgress': "Connexion à Cloudflare",
+  'tunnelPhysical': "Réseau physique · port 7844",
+  'tunnelWarp': "Via WARP uniquement",
+  'tunnelReview': "Vérifier le partage",
+  'tunnelConfirm':
+      "Seules les destinations locales approuvées seront accessibles. Les personnes autorisées pourront utiliser ces services.",
+  'tunnelWarnPublic':
+      "Toute personne sur Internet peut accéder à ce site sans se connecter.",
+  'tunnelWarnPrivate':
+      "D’autres appareils de votre organisation pourraient accéder à ces ports. Vérifiez vos règles Gateway.",
+  'tunnelWarnAccess':
+      "Seules les adresses e-mail de la liste disposant d’identifiants Cloudflare Access valides sont autorisées.",
+  'tunnelCreate': "Créer les ressources cloud",
+  'tunnelRemove': "Supprimer les ressources cloud",
+  'tunnelStopAll': "Arrêter tous les partages",
+  'tunnelVerifiedAbsent':
+      'J’ai vérifié dans Cloudflare que la ressource ci-dessus est absente. Effacer sa trace si la prochaine vérification le confirme.',
+  'tunnelRemoveWarn':
+      "Supprimer les ressources Cloudflare créées pour cet hôte ? Le simple arrêt du partage les conserve.",
+  'tunnelFailed': "Partage indisponible. Vérifiez les paramètres et le réseau.",
+  'tunnelInvalid': 'Vérifiez les champs obligatoires et leur format.',
+  'tunnelSecret':
+      "Enregistré dans le coffre d’identifiants du système. Laissez vide pour le réutiliser.",
+  'tunnelTemporary': "Utilisé une fois et jamais enregistré.",
+  'tunnelOnline': "Connecteur en ligne",
+  'tunnelUnverified': "Accès externe non vérifié",
+  'tunnelLocal': "Service local accessible",
+  'tunnelRunning': "Partages actifs",
+  'tunnelStopped': "Arrêté",
+  'tunnelStart': "Démarrer le partage",
+  'tunnelStop': "Arrêter le partage",
+  'tunnelPending': "En attente de Cloudflare",
+  'tunnelRecovery': "Ressources cloud à vérifier",
+  'tunnelExit':
+      "Laissez Usque actif dans la zone de notification pour continuer le partage.",
+  'tunnelAcknowledge': "Je sais qui peut accéder à ce service.",
+  'tunnelOffline': "Enregistrer sans démarrer",
+  'tunnelDelete': "Supprimer l’hôte",
+  'tunnelDeleteWarn':
+      "Supprimer de cet appareil l’hôte et son jeton enregistré ?",
+  'tunnelAddress': 'Nom d’hôte public',
+  'tunnelName': 'Nom',
+  'tunnelUnknown': "Indisponible dans cette version d’Usque",
 };

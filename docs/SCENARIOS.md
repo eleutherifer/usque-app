@@ -69,6 +69,19 @@ WARP Free，或带组织名的 Zero Trust）。点击其他账号所在行即设
 
 ## Create and edit / 创建与编辑
 
+Choose [WARP exit region](WARP_EXIT_REGION.md) to save a **Smart** target
+country or a manual helper reference and applicable direct option. Each
+connection checks current sources again. The winning Smart server, its account
+and observed countries stay out of the scene. Region and long-lived chain
+settings are independent. Only one exit mode can be enabled at once.
+Switching the country from **Home** changes the current settings only, so the
+selected scene then shows **Modified** in Profiles until you update or restore it.
+
+在场景中选择 [WARP 出口地区](WARP_EXIT_REGION.md)，可保存 **Smart** 目标地区，或手动辅助节点引用和适用的直连选项。
+建连时重新检查当前来源。Smart 自动选中的服务器、账号及实测地区不写入场景。
+辅助节点选择独立于长期链式出口，两种模式互斥。
+在**首页**切换国家只改变当前设置，所选场景随后在配置页显示**已修改**，可用当前设置更新场景或还原场景设置。
+
 1. Choose **New scene** to capture the current confirmed saved network settings.
 2. Keep or replace the suggested name. Open **WARP account** and pick **Use the current account**
    (which names the account it follows) or a specific account; the pick returns
@@ -88,7 +101,7 @@ WARP Free，或带组织名的 Zero Trust）。点击其他账号所在行即设
 **保存并使用** 先保存，再显示切换预览。取消预览不会撤销模板保存。
 离开尚未保存的编辑器时，可以继续编辑或放弃修改。
 
-Scenes contain optional account binding, the chain-proxy switch and exit
+Scenes contain optional account binding, WARP exit region, the chain-proxy switch and exit
 reference, Proton server preferences, transport and IP-family preferences, and
 endpoint selection, presets, addresses, port and SNI. VPN/TUN, SOCKS5, HTTP and
 system-proxy switches, LAN access, ad blocking, custom routing, country direct
@@ -103,8 +116,11 @@ endpoints within the bound subscription does not mark the scene **Modified**, wh
 deleting the referenced subscription or mismatched account tiers fail closed with
 `SCENARIO_DEPENDENCY_UNAVAILABLE`. See [Endpoint subscriptions](ENDPOINT_SUBSCRIPTIONS.md).
 The selected chain exit retains its own final DNS configuration.
+Because local-proxy DNS stays a device setting, a scene whose exit cannot
+resolve at the proxy server is refused while that mode is set. The scene editor
+names this conflict; change the DNS mode under **Proxy** first.
 
-场景保存可选账号绑定、链式代理开关及出口引用、Proton 节点偏好、传输协议、IP 策略
+场景保存可选账号绑定、WARP 出口地区、链式代理开关及出口引用、Proton 节点偏好、传输协议、IP 策略
 和端点。VPN/TUN、SOCKS5、HTTP、系统代理开关，局域网访问、广告拦截、自定义分流、
 国家／地区直连，以及 WARP、直连、本地代理 DNS 全部沿用全局设置。监听地址与认证、
 Kill Switch、自动连接、Android 按应用选择及高级调优也保持全局。
@@ -115,6 +131,8 @@ Zero Trust 注册端点由账号管理，手动场景只更新目标
 `SCENARIO_DEPENDENCY_UNAVAILABLE` 拒绝应用。参见[端点订阅](ENDPOINT_SUBSCRIPTIONS.md)。
 链式出口的最终
 DNS 沿用所选出口配置；保存场景本身不会修改出口库中的凭据或配置。
+本地代理 DNS 属于全局设置：如果当前为**由代理服务器解析**，而场景的出口不支持这种方式，该场景无法使用。
+场景编辑页会提示这一冲突，请先在**代理**页更改 DNS 方式。
 
 The **Endpoint** group uses the same controls as **Advanced network settings**:
 Automatic or Custom, manual IPv4/IPv6 or a built-in IPv6 preset, port, SNI and
@@ -299,6 +317,8 @@ and cannot read schema 27.
 Version v0.3.5 migrates settings to schema 28, which v0.3.4 and older cannot read.
 Version v0.3.6-beta.1 and v0.4.0 migrate settings through schema 29 to schema 30 (adding endpoint
 subscription binding for scenes), which v0.3.5 and older cannot read.
+Later versions use schema 31, which lets a scene name a VPN Gate country; v0.4.0
+and older cannot read it.
 Schema 27 introduces the scene library, selection and latest-switch record.
 Upgrading a configuration without scenes starts with an empty library and no
 selection, preserving existing accounts and device settings. Scenes and their
@@ -318,6 +338,7 @@ account without the scene.
 场景功能在 v0.3.4 中引入；已发布的 v0.3.3 不包含该功能，也无法读取 schema 27。
 v0.3.5 将设置迁移至 schema 28，v0.3.4 及更早版本无法读取；v0.3.6-beta.1 与 v0.4.0 经 schema 29
 迁移至 schema 30（新增场景与端点订阅绑定），v0.3.5 及更早版本无法读取。
+之后的版本使用 schema 31，场景可以指定 VPN Gate 国家，v0.4.0 及更早版本无法读取。
 Schema 27 一次引入场景库、当前选择和最近切换记录。从没有场景的配置升级时，
 场景库为空且没有选择，原账号与全局设置保持不变。场景及其快照必须包含端点和
 当前受管字段；开发期旧场景格式不提供迁移或回退。尚不支持场景的引擎仍可管理账号。

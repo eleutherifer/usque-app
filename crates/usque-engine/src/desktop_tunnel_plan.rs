@@ -18,6 +18,10 @@ pub(crate) fn tunnel_plan(
         split_dns,
     );
     plan.defer_network_configuration = profile.chain_enabled();
+    plan.region_helper = direct_region_policy(profile, identity);
+    if let Ok(tier) = identity.endpoint_preset_tier() {
+        apply_smart_preset(&mut plan, profile, tier);
+    }
     if profile.endpoint.selection == usque_core::EndpointSelection::Automatic
         && profile.endpoint.subscription_id.is_none()
     {
@@ -44,6 +48,70 @@ pub(crate) fn tunnel_plan(
     plan
 }
 
+pub(crate) fn apply_smart_preset(
+    plan: &mut agent_v1::TunnelPlan,
+    profile: &Profile,
+    tier: usque_core::EndpointPresetTier,
+) {
+    if let Some(region) = profile
+        .active_region()
+        .and_then(|settings| settings.smart_preset())
+    {
+        plan.region_helper = Some(agent_v1::RegionHelperPolicy {
+            smart_preset: Some(agent_v1::PresetEndpointPolicy {
+                hostname: region.hostname(tier).into(),
+                port: profile.endpoint.port.into(),
+                udp: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+}
+
+fn direct_region_policy(
+    profile: &Profile,
+    identity: &MasqueTlsIdentity,
+) -> Option<agent_v1::RegionHelperPolicy> {
+    use usque_core::chain_exit::ChainProtocol;
+    profile
+        .active_region()
+        .filter(|r| r.direct && r.custom.is_some())?;
+    let (protocol, endpoints) = identity.direct_region_endpoints()?;
+    let socks5 = protocol == ChainProtocol::Socks5;
+    let mut dns = false;
+    let mut targets = Vec::new();
+    for endpoint in endpoints {
+        // Only a local SOCKS service can use loopback, with no physical grant.
+        if endpoint.host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        let literal = endpoint.address().map(|socket| socket.ip());
+        dns |= literal.is_none()
+            || (socks5
+                && literal
+                    .is_some_and(usque_core::endpoint_subscriptions::is_usable_public_endpoint_ip));
+        targets.push(agent_v1::RegionHelperTarget {
+            address: literal.map(|ip| ip.to_string()).unwrap_or_default(),
+            port: endpoint.port.into(),
+        });
+    }
+    let encrypted_dns = profile
+        .direct_dns
+        .bootstrap_ips
+        .iter()
+        .filter(|_| dns)
+        .map(|ip| SocketAddr::new(*ip, profile.direct_dns.port).to_string())
+        .collect();
+    Some(agent_v1::RegionHelperPolicy {
+        targets,
+        smart_preset: None,
+        protocol: if protocol.requires_udp() { 17 } else { 6 },
+        socks5,
+        encrypted_dns,
+    })
+}
+
 pub(crate) fn tunnel_plan_from_assignment(
     profile: &Profile,
     assigned_ipv4: std::net::Ipv4Addr,
@@ -52,7 +120,9 @@ pub(crate) fn tunnel_plan_from_assignment(
     split_dns: bool,
 ) -> agent_v1::TunnelPlan {
     let split_dns = split_dns
+        || !profile.private_network.is_empty()
         || profile.uses_encrypted_warp_dns()
+        || profile.uses_ipv4_only_warp_exit()
         || profile.chain_enabled()
             && (profile.dns_mode == usque_core::DnsMode::Tunnel
                 || profile.custom_chain().is_some())
@@ -145,8 +215,8 @@ pub(crate) fn tunnel_plan_from_assignment(
         profile_id: profile.id.to_string(),
         endpoint: endpoint.to_string(),
         mtu: u32::from(profile.mtu),
-        // Endpoint policy selects the physical MASQUE ingress only. DNS is
-        // carried inside CONNECT-IP and remains dual-stack over either ingress.
+        // Keep both assigned families captured, even with an IPv4-only exit.
+        // The internal resolver filters tunnel answers after direct routing.
         dns_servers: if split_dns {
             [
                 (!assigned_ipv4.is_unspecified()).then_some(SPLIT_DNS_IPV4.to_string()),
@@ -163,7 +233,7 @@ pub(crate) fn tunnel_plan_from_assignment(
                 .collect()
         },
         split_exclusions: Vec::new(),
-        allow_lan: profile.allow_lan,
+        allow_lan: profile.exclude_lan_from_tun(),
         kill_switch: profile.kill_switch,
         assigned_ipv4: if assigned_ipv4.is_unspecified() {
             String::new()
@@ -183,6 +253,7 @@ pub(crate) fn tunnel_plan_from_assignment(
         automatic_endpoint_policy: automatic_policy.map(automatic_policy_to_proto),
         preset_endpoint_policy: None,
         hostname_endpoint_policy,
+        region_helper: None,
     }
 }
 

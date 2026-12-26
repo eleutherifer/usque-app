@@ -2,6 +2,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use usque_core::vpngate::FinalNetworkParameters;
 use usque_core::{Profile, ProxyDnsMode};
 
 use super::L4Client;
@@ -42,6 +43,7 @@ pub(crate) struct L4Runtime {
     listeners: Vec<SocketAddr>,
     dns: Arc<StreamDns>,
     warp_dns_servers: Vec<IpAddr>,
+    warp_ipv4_only: bool,
     services: ProxyServices,
     cancellation: CancellationToken,
     tasks: Vec<JoinHandle<()>>,
@@ -72,7 +74,8 @@ impl L4Runtime {
                 ProxyDnsMode::Remote,
                 self.services.protector.clone(),
             )
-            .with_warp_dns(self.services.resolver.final_doh()),
+            .with_warp_dns(self.services.resolver.final_doh())
+            .with_warp_ipv4_only(self.warp_ipv4_only),
         )
     }
     pub(crate) async fn start_with_telemetry(
@@ -143,6 +146,7 @@ impl L4Runtime {
             cancellation,
             telemetry,
             None,
+            false,
             counters,
         )
         .await?;
@@ -163,6 +167,7 @@ impl L4Runtime {
         cancellation: CancellationToken,
         telemetry: ConnectionTelemetry,
         underlay_quality: Option<crate::NetworkQualityTelemetry>,
+        proxy_doh: bool,
         counters: Arc<TrafficCounters>,
     ) -> Result<Self, TransportError> {
         let quality = telemetry.network_quality();
@@ -210,18 +215,12 @@ impl L4Runtime {
                 }
             }
         }));
-        let servers = client
-            .proxy
-            .as_ref()
-            .filter(|proxy| !proxy.config.dns_servers.is_empty())
-            .map(|proxy| proxy.config.dns_servers.clone())
-            .unwrap_or_else(|| dns_servers(profile));
-        let mut doh = client
-            .proxy
-            .as_ref()
-            .filter(|proxy| proxy.config.uses_doh(profile))
-            .map(|_| {
-                crate::encrypted_dns::FinalDohResolver::new(
+        let tunnel_families = super::TunnelFamilies::from_assigned(ipv4, profile.exit_ipv6(ipv6));
+        let servers = dns_servers(profile, client.proxy.as_deref());
+        let mut doh = proxy_doh
+            .then(|| {
+                crate::encrypted_dns::FinalDohResolver::for_families(
+                    tunnel_families,
                     dialer.clone(),
                     protector.clone(),
                     quality.clone(),
@@ -240,7 +239,8 @@ impl L4Runtime {
                         profile.dns_servers.clone(),
                         ProxyDnsMode::Remote,
                         protector.clone(),
-                    ),
+                    )
+                    .with_warp_ipv4_only(profile.uses_ipv4_only_warp_exit()),
                     dialer.clone(),
                     protector.clone(),
                     quality.clone(),
@@ -268,7 +268,9 @@ impl L4Runtime {
         let resolver = if client.proxy.is_some() {
             resolver.with_doh(doh)
         } else {
-            resolver.with_warp_dns(doh)
+            resolver
+                .with_warp_dns(doh)
+                .with_warp_ipv4_only(profile.uses_ipv4_only_warp_exit())
         };
         let services = ProxyServices {
             telemetry: telemetry.clone(),
@@ -315,6 +317,7 @@ impl L4Runtime {
                     client.budget.clone(),
                     client.metrics.clone(),
                     quality,
+                    tunnel_families,
                 )
                 .await?,
             )
@@ -352,6 +355,7 @@ impl L4Runtime {
             listeners: Vec::new(),
             dns,
             warp_dns_servers: profile.dns_servers.clone(),
+            warp_ipv4_only: profile.uses_ipv4_only_warp_exit(),
             services,
             cancellation,
             tasks: vec![sampler.detach(), pool_maintenance.detach()],
@@ -369,14 +373,19 @@ impl L4Runtime {
         prepared: &usque_core::vpngate::PreparedProfile,
         network: crate::InternalNetwork,
         underlay_quality: crate::NetworkQualityTelemetry,
-        assigned: (Ipv4Addr, Ipv6Addr),
+        exit: &FinalNetworkParameters,
         protector: Arc<dyn SocketProtector>,
         geo_policy: Arc<GeoDirectPolicy>,
         status: Option<tokio::sync::watch::Sender<usque_core::vpngate::GateStatus>>,
         startup_cancel: &CancellationToken,
         deadline: tokio::time::Instant,
-        continuous: bool,
+        // A continuous start serves its listeners at once and checks the
+        // server in the background. The value tells whether the server already
+        // worked in this connection.
+        continuous: Option<bool>,
     ) -> Result<Self, TransportError> {
+        let recovering = continuous.unwrap_or_default();
+        let continuous = continuous.is_some();
         crate::encrypted_dns::validate_direct_dns_support(&profile.direct_dns)?;
         let cancellation = CancellationToken::new();
         let guard = cancellation.clone().drop_guard();
@@ -447,15 +456,23 @@ impl L4Runtime {
         // remain attached to the selected WARP attempt, including H2/L4 limits.
         let path = network.health_snapshot().path();
         quality.begin_connection(path.transport, path.endpoint_family);
+        // Auto recognizes the exact inherited dual-stack defaults. Decide
+        // before replacing them with the exit's usable DNS server list.
+        let proxy_doh = proxy.config.uses_doh(profile);
+        let effective = crate::data_plane::proxy_exit_profile(profile, exit, &proxy.config);
         let mut runtime = Self::finish(
-            profile,
+            &effective,
             client,
-            assigned,
+            (
+                exit.ipv4.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                exit.ipv6.unwrap_or(Ipv6Addr::UNSPECIFIED),
+            ),
             protector,
             geo_policy,
             cancellation,
             telemetry,
             Some(underlay_quality),
+            proxy_doh,
             counters,
         )
         .await?;
@@ -466,10 +483,12 @@ impl L4Runtime {
             let mut generation = if proxy.verified.load(Ordering::Acquire) { network.session_generation() } else { None };
             let mut attempt = 0u32;
             let mut ever_ready = !continuous;
+            let mut retries = crate::gate_selection::StartupRetries::new(recovering);
             loop {
                 let state = health.borrow_and_update().clone();
                 match &state {
                     RuntimeHealth::Failed { .. } => {
+                        proxy.status.send_modify(|s| s.warp_stage = Some("error".into()));
                         final_health.send_replace(state);
                         proxy.fail(GateFailure::Transport);
                         break;
@@ -478,6 +497,7 @@ impl L4Runtime {
                         if generation != network.session_generation() || !proxy.verified.load(Ordering::Acquire) {
                             proxy.verified.store(false, Ordering::Release);
                             attempt = attempt.saturating_add(1);
+                            retries.attempt();
                             final_health.send_replace(if !ever_ready { RuntimeHealth::Connecting { requested: state.path(), attempt } } else { RuntimeHealth::Reconnecting {
                                 last_path: state.path(), attempt, reconnect_count: state.reconnect_count(),
                                 reason: "Checking final proxy after WARP recovery".into(),
@@ -493,13 +513,24 @@ impl L4Runtime {
                                 Ok(()) => { ever_ready = true; generation = network.session_generation(); final_health.send_replace(state); },
                                 Err(crate::tcp::DialError::Rejected(407)) => { proxy.fail(GateFailure::Authentication); break; },
                                 Err(crate::tcp::DialError::Protocol | crate::tcp::DialError::InvalidTarget) => { proxy.fail(GateFailure::Protocol); break; },
-                                Err(_) => {},
+                                Err(_) if !ever_ready && retries.exhausted() => {
+                                    proxy.fail(GateFailure::Unreachable);
+                                    break;
+                                },
+                                Err(_) => {
+                                    proxy.status.send_modify(|s| {
+                                        crate::vpngate::node_progress(s, &state, GateStage::Reconnecting);
+                                    });
+                                },
                             }
                         } else { final_health.send_replace(state); }
                     }
                     _ => {
+                        retries.interrupted();
                         proxy.verified.store(false, Ordering::Release);
-                        proxy.status.send_modify(|s| s.stage = GateStage::Reconnecting);
+                        proxy.status.send_modify(|s| {
+                            crate::vpngate::node_progress(s, &state, GateStage::Reconnecting);
+                        });
                         final_health.send_replace(state);
                     }
                 }
@@ -519,12 +550,7 @@ impl L4Runtime {
         let mut services = self.services.clone();
         services.resolver = Resolver::for_streams(
             self.dns.clone(),
-            self.client
-                .proxy
-                .as_ref()
-                .filter(|proxy| !proxy.config.dns_servers.is_empty())
-                .map(|proxy| proxy.config.dns_servers.clone())
-                .unwrap_or_else(|| dns_servers(profile)),
+            dns_servers(profile, self.client.proxy.as_deref()),
             profile.proxy.dns_mode,
             services.protector.clone(),
         );
@@ -536,6 +562,7 @@ impl L4Runtime {
             services
                 .resolver
                 .with_warp_dns(self.services.resolver.final_doh())
+                .with_warp_ipv4_only(self.warp_ipv4_only)
         };
         services
     }
@@ -764,6 +791,10 @@ impl L4Runtime {
                     self.client.budget.clone(),
                     self.client.metrics.clone(),
                     self.monitor.network_quality_telemetry(),
+                    super::TunnelFamilies::from_assigned(
+                        self.assigned_ipv4,
+                        profile.exit_ipv6(self.assigned_ipv6),
+                    ),
                 )
                 .await?,
             );
@@ -799,8 +830,12 @@ impl Drop for L4Runtime {
     }
 }
 
-fn dns_servers(profile: &Profile) -> Vec<IpAddr> {
-    if profile.proxy.dns_mode == ProxyDnsMode::LocalConfigured {
+fn dns_servers(profile: &Profile, proxy: Option<&crate::proxy_exit::ProxyDialer>) -> Vec<IpAddr> {
+    // Explicit chain DNS takes precedence over legacy listener settings.
+    // The effective profile already contains the filtered exit servers.
+    if profile.proxy.dns_mode == ProxyDnsMode::LocalConfigured
+        && proxy.is_none_or(|proxy| proxy.config.dns_servers.is_empty())
+    {
         profile.proxy.dns_servers.clone()
     } else {
         profile.dns_servers.clone()

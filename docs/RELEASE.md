@@ -5,15 +5,16 @@ record that the current checkout has been published. The authoritative
 executable contracts are [release.yml](../.github/workflows/release.yml) and
 [release_contract.py](../tool/release_contract.py).
 
-The checked-in application metadata and workflow target `v0.4.0` /
-`0.4.0+33`. The current stable release is [v0.3.5](https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.3.5),
-followed by the [v0.3.6-beta.1](https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.3.6-beta.1) prerelease.
+The checked-in application metadata and workflow target `v0.4.1` /
+`0.4.1+34`. The [v0.4.0 tag](https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.4.0)
+is the baseline for the next stable release notes. Updating the template does
+not change the release target or authorize a new release.
 [v0.3.3](https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.3.3) was
 published as the stable Latest on 2026-10-26 (UTC) from
 `1d44597ddb6dee7fca6700c0442e0d3856eea31b` with 34 public assets.
 [v0.3.2](https://github.com/GeorgeXie2333/usque-app/releases/tag/v0.3.2) was
 published on 2026-10-17 from `02685ee399debf93731751f59b33cdfaef49dcdf`.
-See [Preparing v0.4.0](#preparing-v040). Published release tags must not
+See [Preparing v0.4.1](#preparing-v041). Published release tags must not
 be moved or reused. A stable tag must match the current main tip and its
 successful CI and CodeQL push runs. On promotion, those runs can verify
 completed dev checks for the same commit. Only the maintainer creates the tag.
@@ -30,6 +31,19 @@ This guide does not authorize moving or reusing a
 published tag; a subsequent release needs a separately reviewed version and
 workflow update and the existing approval gates. Static and compile-only
 checks are not evidence of a successful real-machine upgrade.
+
+## Preparing v0.4.1
+
+The 14 workspace packages use `0.4.1` and the 21 catalogs show Usque 0.4.1.
+Android universal/ARMv7/ARM64/x86_64 use 34000/34001/34002/34004. The MSI
+version is `0.4.199`, the Agent PE version is `0.4.199.0`, and macOS uses build
+34. Back up data before migrating to schema 31. See the
+[upgrade guide](INSTALLATION.md#configuration-compatibility-when-upgrading).
+
+Require successful candidate CI, CodeQL and the regular Build gate, followed
+by the main push checks. Verify the seven platform jobs, the second signing
+review for the six connectors, and all 51 staged files before approving
+publication. Keep symbols in `dist/flutter-symbols/0.4.1+34/<SHA>/`.
 
 ## Preparing v0.4.0
 
@@ -53,7 +67,8 @@ python tool/release_contract.py verify-version --root . --tag v0.4.0 --android-v
 Require exact-candidate CI, Build and CodeQL and then `main` push CI and
 CodeQL (which can reuse verified `dev` checks for the same commit). Publish a
 non-draft stable Latest release with 16 packages and 38 public assets (39 staged
-files including the two internal Linux ELF reports). Reuse the attested Windows
+files including the two internal Linux ELF reports). Later releases add six
+connector packages; see [Artifact flow](#artifact-flow). Reuse the attested Windows
 engine producer when its inputs match, retain both engine restore receipts, PDBs
 and the three Flutter symbol archives under `dist/flutter-symbols/0.4.0+33/<SHA>/`,
 batch the seven-job `release-signing` review, and keep `release-publish` as a
@@ -327,7 +342,7 @@ dependencies of publication.
 
 ### Batch the signing review
 
-For the next tag, wait until **all seven** signing
+For the next tag, wait until **all seven** platform signing
 jobs (Windows x64-v2/ARM64, macOS arm64/x86_64, Linux amd64/arm64 and Android) are awaiting review, then
 approve `release-signing` together. Do not approve the first arriving job and
 then repeatedly approve later platforms. The release-gate summary supplies a
@@ -351,6 +366,14 @@ It expects seven distinct approved deployments for the same candidate. A changed
 snapshot, uncertain response, timeout or partial approval must be inspected in
 GitHub; do not automatically retry or approve the remaining jobs one by one.
 Reruns must use the explicitly reviewed attempt number, not earlier evidence.
+
+The Cloudflare Tunnel connector job needs a second `release-signing` review. Its
+package headers contain the hashes of the signed Windows and macOS images, so it
+can start only after all seven platform jobs succeed. Run the same command with
+`--stage connector`. This stage requires those seven successes and exactly one
+waiting job, and `--approve` expects one deployment. The job signs the six
+headers with the Linux release key on a Linux runner, which keeps that key off
+the Windows and macOS runners.
 
 GitHub still protects each job individually, so this targets a single review
 batch rather than promising a single deployment object. See GitHub's
@@ -413,12 +436,16 @@ bypasses the fingerprint check.
    extraction, 64-bit ELF LOAD segments must support 16 KiB alignment, and ZIP
    alignment must pass. Wrong ABIs, duplicate entries, shipped symbols and native
    debug information are rejected before candidate upload. No APK is installed.
-3. The two native Mac jobs sign and verify the app and DMG with the pinned project certificate. Staging checks each DMG's GitHub provenance against the exact tag, workflow and commit, requires all sixteen packages and generates their SPDX SBOM attestations. See [macOS verification](CODE_SIGNING.md#configure-and-verify-macos-release-signing).
-4. The publish job rechecks the staged manifest, calculates final checksums and publishes fourteen user-facing installers, two update-only MSIs, the manifest, checksums, sixteen SPDX SBOMs and four Linux signature metadata files.
+   Each desktop job also builds the [Cloudflare Tunnel connector](../companions/cloudflared/README.md)
+   for its own architecture. Windows and macOS sign it with the platform identity
+   and check that it still starts. Linux starts it inside the Engine's sandbox.
+   The connector job then signs six headers and assembles six `.utb` packages.
+3. The two native Mac jobs sign and verify the app and DMG with the pinned project certificate. Staging checks each DMG's GitHub provenance against the exact tag, workflow and commit, requires all 22 packages and generates their SPDX SBOM attestations. See [macOS verification](CODE_SIGNING.md#configure-and-verify-macos-release-signing).
+4. The publish job rechecks the staged manifest, calculates final checksums and publishes fourteen user-facing installers, two update-only MSIs, six connector packages, the manifest, checksums, 22 SPDX SBOMs and four Linux signature metadata files: 50 public assets from 51 staged files. The staged candidate also holds two internal Linux ELF reports, and the checksums are written at publication.
    Separately retain the three matching Flutter symbol artifacts for the
    supported lifetime of this release, following [Flutter release symbols](FLUTTER_SYMBOLS.md).
    Verify their source SHA, version, AOT/build-ID and symbol hashes against the
-   actual packages. Symbols stay outside the 38 public Release assets and must
+   actual packages. Symbols stay outside the 50 public Release assets and must
    not be deleted with temporary package-verification downloads.
 5. Only in a private repository, and when repository variable `RUN_PROTECTED_RELEASE_VALIDATION` is exactly `true`, five protected self-hosted runner classes separately exercise the staged candidate: separate Windows and Linux snapshot VMs, a dedicated Android device, an independent network observer, and a controlled performance lab. The public repository skips these jobs even if the variable is enabled; its Actions artifacts cannot provide a restricted evidence store.
 6. Protected validation is supplemental and does not gate publication. In the private execution context, the aggregator emits `reliability-report.json` and `device-matrix.md` only when every required report and evidence file passes its exact-candidate and isolation checks. These artifacts inherit the private repository's read permissions. Skipped or unavailable validation is `not_run`, not a pass. Missing infrastructure, `failed`, and `not_run` never become release approval.
@@ -444,30 +471,49 @@ cleanup steps, and publication retains its separate review.
 
 ## Release-note format
 
-`.github/RELEASE_NOTES_TEMPLATE.md` is the publication source for the GitHub
-Release body. Before creating a new release tag, replace the **Highlights**
-items and version summary with that release's user-visible changes. Keep the
-upgrade notes and folded technical and DNS details in sync with that version,
-and recheck versioned facts such as configuration schema, Agent protocol, and
-recovery journal and export schema numbers against the source. Every statement is written in
-English first, followed immediately by its Simplified Chinese translation.
-Separate each bilingual list item from the next with a blank line so GitHub
-renders paragraph spacing after the Chinese text as well as before it.
-Keep the standard sections for official downloads, installation requirements,
-signature and evidence verification, and issue feedback.
-Keep the short format: summary, highlights, fourteen download entries, EXE
-guidance, upgrade warnings, verification and feedback remain visible. Fold
-supplementary technical/privacy detail in a default-collapsed `details` block
-with an English-first bilingual summary. Do not restore the older long format.
+[The release template](../.github/RELEASE_NOTES_TEMPLATE.md) is the source of
+the GitHub Release body. Review it before creating a tag.
+
+1. Compare the candidate with the **previous stable release**. Review the
+   tagged behavior and the final diff alongside the commit log. Write about
+   what users gain when they upgrade. Include fixes only for problems users
+   could encounter in the previous stable version. For features introduced
+   during this cycle, describe the final behavior once. Omit bugs introduced
+   and fixed during development, intermediate designs and internal changes.
+2. Update the English summary, upgrade warning and Full changelog comparison
+   base. Verify migration and rollback advice, compatibility, platform limits,
+   privacy implications and any optional components against the candidate.
+   Check any configuration schema, Agent protocol, recovery journal and
+   export version numbers against the source.
+3. Keep the four headings in order with the emoji first.
+   `## ✨ Highlights`, `## 📥 Downloads`, `## 🔐 Verify before installing`
+   and `## 💬 Feedback`. Use English throughout except for the single
+   collapsed Simplified Chinese translation at the end of Highlights.
+4. Group detailed changes under `###` headings by feature, fix or platform.
+   Describe one change per line, beginning with a relevant emoji and a space.
+   Bold the key phrase. End each line except the last in a group with
+   `<br>` so GitHub preserves line breaks. Leave a blank line around each
+   heading. Cover new features, improvements and fixes without a fixed quota.
+5. Mirror every group and item in the Chinese `<details>` block, keeping
+   the same order and emoji. Leave the block closed by default. Check the
+   translations by hand. The renderer checks structure and character usage,
+   but cannot verify meaning or whether a bug affected the previous release.
+6. Keep the installer table, EXE guidance, verification and feedback visible.
+   Keep additional connection and privacy information in a separate collapsed
+   English section. Update release-specific assertions in
+   `tool/test_release_contract.py` and run the
+   [required checks](../CONTRIBUTING.md#markdown-only-changes).
 
 The release renderer accepts only the version, official repository URL, and
 the three validated certificate fingerprints (Windows, macOS, Android) and the checked-in Linux Ed25519 public key as template values. It rejects missing
-or unknown template values and links outside this repository. This keeps the
+or unknown template values. Links must stay in this repository except for the
+exact reference project credited alongside issue #228 in the English and
+Chinese WARP exit region highlights. This keeps the
 published body free of community-group links, sponsorships, advertisements,
-affiliate links, and referral codes. GitHub-generated release notes stay off
-because an automatically appended monolingual changelog would break the
-bilingual ordering. The publish job fails instead of falling back to an
-unrendered or partially rendered body.
+affiliate links, and referral codes. The release gate runs the release-note
+tests before signing. The publish job renders the checked-in template again
+and fails if validation fails. GitHub-generated notes stay disabled to avoid
+appending an unreviewed changelog.
 
 Download badges and platform icons live in `docs/assets/release/` and use
 repository image URLs pinned to the release tag. Keep all fourteen installer links,
@@ -475,7 +521,6 @@ accurate system requirements, and descriptive image alt text when updating the
 table. All download buttons use one SVG size (168×40) so they scale evenly on
 narrow screens; the release tests enforce it. Do not add third-party badge
 services or update-only MSI download buttons.
-Keep the four required bilingual section names; decorative emoji may follow them.
 
 The current workflow's primary files, shown with a `vX.Y.Z` placeholder for the
 next reviewed version (official only after approved publication):
@@ -496,10 +541,12 @@ next reviewed version (official only after approved publication):
 - `usque-vX.Y.Z-android-x86_64.apk`
 - `usque-vX.Y.Z-android-armeabi-v7a.apk`
 - `usque-vX.Y.Z-android-universal.apk`
+- `usque-tunnel-host-vX.Y.Z-{linux,windows,macos}-{x86_64,aarch64}.utb`
 
 The two EXEs, two Mac DMGs, six Linux files and four APKs are user-facing packages; the two MSIs are
-update payloads consumed by the signed Windows updater. In addition to these
-sixteen primary artifacts, the public release includes `release-manifest.json`,
+update payloads consumed by the signed Windows updater. Desktop apps download
+their own `.utb` connector when a user asks for it. In addition to these 22
+primary artifacts, the public release includes `release-manifest.json`,
 `SHA256SUMS`, each artifact's SPDX SBOM, and two Linux manifests with detached
 Ed25519 signatures. Common release-manifest schema 1 is preserved for existing
 Windows/Android updaters; Linux entries and the public key are appended. A public

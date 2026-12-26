@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../models/app_models.dart';
 import '../services/engine_client.dart';
 import 'app_strings.dart';
+import 'chain_strings.dart';
 import 'proton_strings.dart';
 
 /// Translate structured failure codes, never backend messages or exception text.
@@ -27,15 +29,108 @@ String userFacingError(AppStrings strings, Object error) {
   };
 }
 
+/// A VPN Gate country can run out of nodes, or its list can be unreachable,
+/// before any node is contacted.
+String? gateDirectoryFailure(AppStrings strings, String? failure) =>
+    switch (failure) {
+      'no_nodes' => strings.get('exit_gate_no_nodes'),
+      'directory_unavailable' => strings.get('gate_fetch_error'),
+      _ => null,
+    };
+
+/// A node and WARP can report the same transport code. Only the attempt's
+/// structured evidence can justify recommending changes to either one.
+String userFacingConnectionFailure(
+  AppStrings strings,
+  EngineSnapshot snapshot,
+) {
+  final chain = snapshot.chainExit;
+  final code = snapshot.errorCode;
+  final failedChain =
+      chain.stage == 'error' ||
+      (chain.stage == 'disabled' && snapshot.vpnGate.stage == 'error');
+  // Preserve specific platform, protection, cleanup and Proton advice.
+  if (failedChain &&
+      const {
+        null,
+        'AUTHENTICATION_FAILED',
+        'AUTHENTICATIONFAILED',
+        'PACKET_RECEIVE_FAILED',
+        'ENDPOINT_PIN_MISMATCH',
+        'CONFIGURATION_INVALID',
+        'ADDRESS_ASSIGNMENT_INVALID',
+        'INTERNAL',
+      }.contains(code)) {
+    final reason = chain.failure ?? snapshot.vpnGate.failure;
+    final proton = protonGateFailure(strings, reason);
+    if (proton != null) return proton;
+    final directory = gateDirectoryFailure(strings, reason);
+    if (directory != null) return directory;
+    if (chain.failureSource == 'proxy_node') {
+      return strings.chain(switch (reason) {
+        'authentication' => 'node_auth_error',
+        'certificate' => 'node_certificate_error',
+        'protocol' => 'node_protocol_error',
+        _ => 'node_error',
+      });
+    }
+    if (chain.failureSource == null) {
+      return strings.chain('unknown_chain_error');
+    }
+  }
+  return userFacingFailure(
+    strings,
+    code: code,
+    details: snapshot.warning,
+    sanitizedDetail: snapshot.failure?.sanitizedDetail,
+  );
+}
+
 String userFacingFailure(
   AppStrings strings, {
   String? code,
   String? details,
-  String? protonContext,
+  String? sanitizedDetail,
 }) {
+  final regionError = switch (sanitizedDetail) {
+    'exit_region_no_verified_nodes' => strings.get('region_no_nodes'),
+    'exit_region_directory_unavailable' => strings.get('gate_fetch_error'),
+    'exit_region_missing_helper' ||
+    'exit_region_helper_unavailable' => strings.get('region_failed'),
+    'exit_region_wrong_country' => strings.get('region_wrong_country'),
+    'exit_region_timeout' => strings.get('operation_timeout'),
+    'exit_region_cleanup' => strings.get('disconnect_cleanup_failed'),
+    'vpn_gate_no_nodes' => strings.get('exit_gate_no_nodes'),
+    'vpn_gate_directory_unavailable' => strings.get('gate_fetch_error'),
+    _ => null,
+  };
+  if (regionError != null) return regionError;
+  final serviceCode = code == 'LINUX_PLATFORM_FAILED' ? sanitizedDetail : code;
+  final serviceKey = switch (serviceCode) {
+    'LINUX_OSTREE_MANAGED' => 'linux_ostree_hint',
+    'LINUX_SERVICE_INCOMPATIBLE' => 'linux_service_reinstall',
+    'LINUX_SERVICE_RUNTIME_MISSING' => 'linux_service_runtime_missing',
+    'LINUX_SERVICE_SOCKET_MISSING' => 'linux_service_socket_missing',
+    'LINUX_SERVICE_NOT_LISTENING' => 'linux_service_not_listening',
+    'LINUX_SERVICE_HANDSHAKE' => 'linux_service_handshake',
+    'LINUX_SERVICE_UNREACHABLE' => 'diag_fail_AGENT_UNREACHABLE',
+    _ => null,
+  };
+  if (serviceCode == 'LINUX_SERVICE_NOT_INSTALLED') {
+    return "${strings.get('diag_fail_AGENT_UNREACHABLE')}\n"
+        "${strings.get('linux_service_title')} → ${strings.get('linux_service_install')}";
+  }
+  if (serviceKey != null) {
+    final hint = strings.get(serviceKey);
+    if (serviceCode == 'LINUX_OSTREE_MANAGED' ||
+        serviceCode == 'LINUX_SERVICE_INCOMPATIBLE') {
+      return hint;
+    }
+    return '$hint\nsystemctl status usque-agent.service';
+  }
   final proton = protonConnectionFailure(strings, code);
   if (proton != null) {
-    final context = protonContext;
+    final context = sanitizedDetail;
     if (context != null &&
         RegExp(
           r'^proton api [0-9]{1,10} http [1-5][0-9]{2}$',
@@ -52,6 +147,7 @@ String userFacingFailure(
   final recovery = strings.windowsRecoveryError(code, details: details);
   if (recovery != null) return recovery;
   final key = switch (code) {
+    'WARP_DNS_IPV4_REQUIRED' => 'warp_dns_ipv4_required',
     'DISCONNECT_CLEANUP_FAILED' ||
     'DISCONNECT_CLEANUP_UNCONFIRMED' => 'disconnect_cleanup_failed',
     'MACOS_PROXY_AGENT_REQUIRED' => 'macos_proxy_agent_required',

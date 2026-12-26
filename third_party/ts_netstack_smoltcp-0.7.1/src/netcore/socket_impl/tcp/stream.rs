@@ -19,15 +19,26 @@ impl Netstack {
     ) -> Response {
         // A cancelled/aborted owner can race a queued Close or I/O request.
         if let Some(handle) = handle
-            && !self
-                .socket_set
-                .iter()
-                .any(|(candidate, _)| candidate == handle)
+            && self.socket_set.try_get::<tcp::Socket>(handle).is_none()
         {
             return Response::Error(Error::invalid_socket_state());
         }
+        use super::SocketRole;
+        let role = match cmd {
+            TcpStreamCommand::ConnectControl { .. } => SocketRole::Control,
+            TcpStreamCommand::ConnectCarrier { .. } => SocketRole::Carrier,
+            _ => SocketRole::Ordinary,
+        };
         match cmd {
-            TcpStreamCommand::Connect {
+            TcpStreamCommand::ConnectControl {
+                remote_endpoint,
+                local_endpoint,
+            }
+            | TcpStreamCommand::ConnectCarrier {
+                remote_endpoint,
+                local_endpoint,
+            }
+            | TcpStreamCommand::Connect {
                 remote_endpoint,
                 local_endpoint,
             } => {
@@ -46,7 +57,7 @@ impl Netstack {
                     );
                 }
 
-                let (mut sock, allocation) = match self.new_outbound_tcp_socket() {
+                let (mut sock, allocation) = match self.new_tcp_for_role(role) {
                     Ok(value) => value,
                     Err(error) => return Response::Error(error),
                 };
@@ -116,6 +127,13 @@ impl Netstack {
                 }
             }
 
+            TcpStreamCommand::ShutdownWrite => {
+                // A reader can outlive TIME_WAIT. Until its owner is dropped,
+                // its handle must not be recycled for a different connection.
+                self.socket_set.get_mut::<tcp::Socket>(handle.unwrap()).close();
+                Response::Ok
+            }
+
             TcpStreamCommand::Close | TcpStreamCommand::Abort => {
                 let handle = handle.unwrap();
 
@@ -138,28 +156,22 @@ impl Netstack {
     /// Drop all TCP sockets that have finished closing.
     #[tracing::instrument(skip_all)]
     pub(crate) fn drain_tcp_closes(&mut self) {
-        let pending = core::mem::take(&mut self.pending_tcp_closes);
-        for handle in pending {
-            if !self
-                .socket_set
-                .iter()
-                .any(|(candidate, _)| candidate == handle)
-            {
-                continue;
-            }
-            let state = {
-                let sock = self.socket_set.get::<tcp::Socket>(handle);
-                sock.state()
+        let mut pending = core::mem::take(&mut self.pending_tcp_closes);
+        pending.retain(|&handle| {
+            let Some(sock) = self.socket_set.try_get::<tcp::Socket>(handle) else {
+                return false;
             };
-
-            let should_remove = state == tcp::State::Closed && !self.owned_by_once_listener(handle);
-            if should_remove {
-                self.socket_set.remove(handle);
-                self.release_tcp_buffer_allocation(handle);
-            } else {
-                self.pending_tcp_closes.push(handle);
+            if sock.state() != tcp::State::Closed || self.owned_by_once_listener(handle) {
+                return true;
             }
+            self.socket_set.remove(handle);
+            self.release_tcp_buffer_allocation(handle);
+            false
+        });
+        if let Some(metrics) = &self.config.tcp_buffer_metrics {
+            metrics.update_pending_closes(pending.len());
         }
+        self.pending_tcp_closes = pending;
     }
 
     fn check_conn(&mut self, handle: SocketHandle, orig_cmd: TcpStreamCommand) -> Response {

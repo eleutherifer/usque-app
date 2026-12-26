@@ -131,18 +131,19 @@ fn only_retryable_startup_failures_are_hidden() {
             &status,
             GateFailure::Transport,
             Some(StartupAttempt::WarpWireguard(attempt)),
+            &connected_warp(),
         );
         assert_eq!(observed.has_changed().unwrap(), attempt == 5);
     }
     let (status, observed) = watch::channel(GateStatus::default());
-    publish_failure(&status, GateFailure::Transport, None);
+    publish_failure(&status, GateFailure::Transport, None, &connected_warp());
     assert_eq!(observed.borrow().stage, GateStage::Error);
 }
 
 // Exercise the real driver, WireGuard worker, private UDP socket and cleanup.
 // The outer MASQUE network is represented only by memory packet queues.
 #[tokio::test(start_paused = true)]
-async fn real_driver_restarts_the_schedule_and_preserves_custom_wireguard_timeout() {
+async fn real_driver_restarts_the_schedule_and_gives_up_on_a_silent_custom_node() {
     let path = RuntimePath {
         transport: usque_core::Transport::Http3,
         endpoint_family: usque_core::AddressFamily::Ipv4,
@@ -170,7 +171,7 @@ async fn real_driver_restarts_the_schedule_and_preserves_custom_wireguard_timeou
     for (source, seconds, cancel_after) in [
         (ChainSource::WarpWireguard, 27, None),
         (ChainSource::WarpWireguard, 27, None), // Fresh connection/recovery resets the sequence.
-        (ChainSource::WireguardCustom, 35, None),
+        (ChainSource::WireguardCustom, 10, None),
         // A Proton source can never silently become an ordinary WG tunnel when
         // the private session certificate/agent capability is absent.
         (ChainSource::ProtonVpn, 0, None),
@@ -180,12 +181,12 @@ async fn real_driver_restarts_the_schedule_and_preserves_custom_wireguard_timeou
         let cancel = CancellationToken::new();
         let (status, observed) = watch::channel(GateStatus::default());
         let started = Instant::now();
-        let prepared = profile(source);
+        let mut prepared = profile(source);
         let connect = GateDriver::start(
-            &prepared,
+            &mut prepared,
             warp.clone(),
             crate::NetworkQualityTelemetry::default(),
-            Some(status),
+            GatePurpose::Chain(Some(status)),
             &cancel,
             started + Duration::from_secs(180),
         );
@@ -212,6 +213,14 @@ async fn real_driver_restarts_the_schedule_and_preserves_custom_wireguard_timeou
             ));
             assert_eq!(observed.borrow().stage, GateStage::Error);
             assert_eq!(observed.borrow().network, None);
+            assert_eq!(
+                observed.borrow().failure_source,
+                Some(if source == ChainSource::ProtonVpn {
+                    GateFailureSource::Local
+                } else {
+                    GateFailureSource::ProxyNode
+                })
+            );
         }
         assert!(matches!(
             warp.health_snapshot(),
@@ -262,9 +271,11 @@ async fn native_ready_queued_before_warp_loss_keeps_the_final_packet_runtime_ali
         dns_servers: vec![],
     };
     let mut actor = Actor {
+        node: None,
         diagnostic_id: 0,
         connection_deadline: Instant::now() + Duration::from_secs(35),
         startup_attempt: StartupAttempt::Once,
+        replied: watch::channel(true).0,
         native,
         transport_output,
         ip_output,
@@ -379,9 +390,11 @@ async fn admitted_chain_reconnect_stays_reconnecting_without_reentering_configur
         label: None,
     }));
     let mut actor = Actor {
+        node: None,
         diagnostic_id: 0,
         connection_deadline: Instant::now() + Duration::from_secs(35),
         startup_attempt: StartupAttempt::Once,
+        replied: watch::channel(true).0,
         native,
         transport_output,
         ip_output,

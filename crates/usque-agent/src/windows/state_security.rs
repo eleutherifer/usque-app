@@ -44,12 +44,16 @@ pub fn secure_agent_state_path(journal_path: &Path) -> Result<(), StateSecurityE
     reject_existing_reparse_points(directory)?;
     apply_protected_dacl(directory)?;
 
-    if journal_path.exists() {
-        let metadata = fs::symlink_metadata(journal_path)?;
-        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(StateSecurityError::UnsafeEntry(journal_path.to_path_buf()));
+    match fs::symlink_metadata(journal_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(metadata) => {
+            if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(StateSecurityError::UnsafeEntry(journal_path.to_path_buf()));
+            }
+            apply_protected_dacl(journal_path)?;
         }
-        apply_protected_dacl(journal_path)?;
     }
     Ok(())
 }
@@ -113,6 +117,7 @@ fn remove_recovery_evidence(agent_directory: &Path) -> Result<(), StateSecurityE
     for name in [
         crate::recovery_diagnostics::RECOVERY_LOG_NAME,
         "recovery-trace-v1.jsonl",
+        crate::panic_record::PANIC_RECORD_NAME,
     ] {
         let evidence = agent_directory.join(name);
         match fs::symlink_metadata(&evidence) {
@@ -241,6 +246,22 @@ impl Drop for SecurityDescriptor {
     }
 }
 
+/// Keep the self-relative descriptor alive during one synchronous SDK call.
+pub(super) fn with_descriptor<T>(
+    sddl: &str,
+    inspect: impl FnOnce(PSECURITY_DESCRIPTOR, u32) -> T,
+) -> Result<T, StateSecurityError> {
+    let descriptor = SecurityDescriptor::from_sddl(sddl)?;
+    // SAFETY: successful SDDL conversion owns a live self-relative descriptor.
+    let size = unsafe { windows_sys::Win32::Security::GetSecurityDescriptorLength(descriptor.0) };
+    Ok(inspect(descriptor.0, size))
+}
+
+#[cfg(test)]
+pub(super) fn with_test_descriptor(sddl: &str, inspect: impl FnOnce(PSECURITY_DESCRIPTOR, u32)) {
+    with_descriptor(sddl, inspect).expect("synthetic security descriptor");
+}
+
 #[derive(Debug, Error)]
 pub enum StateSecurityError {
     #[error("Agent recovery journal path must be an absolute file path: {0}")]
@@ -260,11 +281,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn evidence_cleanup_removes_only_the_two_allowlisted_files() {
+    fn evidence_cleanup_removes_only_the_allowlisted_files() {
         let directory = tempfile::tempdir().unwrap();
         for name in [
             "recovery-trace-v1.jsonl",
             crate::recovery_diagnostics::RECOVERY_LOG_NAME,
+            crate::panic_record::PANIC_RECORD_NAME,
             "unrelated.json",
         ] {
             fs::write(directory.path().join(name), "fixture").unwrap();
@@ -272,6 +294,12 @@ mod tests {
         remove_recovery_evidence(directory.path()).unwrap();
         assert!(directory.path().join("unrelated.json").exists());
         assert!(!directory.path().join("recovery-trace-v1.jsonl").exists());
+        assert!(
+            !directory
+                .path()
+                .join(crate::panic_record::PANIC_RECORD_NAME)
+                .exists()
+        );
         fs::create_dir(directory.path().join("recovery-trace-v1.jsonl")).unwrap();
         assert!(remove_recovery_evidence(directory.path()).is_err());
         assert!(directory.path().join("recovery-trace-v1.jsonl").is_dir());

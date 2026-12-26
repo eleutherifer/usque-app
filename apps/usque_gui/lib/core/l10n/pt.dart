@@ -2,6 +2,22 @@
 const Map<String, String> kPtCatalog = <String, String>{
   'dns_doh_url': 'URL de DoH',
   'dns_invalid_doh_url': 'Digite uma URL HTTPS de DNS válida',
+  'zt_mesh_inbound': 'Permitir conexões WARP-to-WARP de entrada',
+  'zt_mesh_hint':
+      'Apenas intervalos IP padrão do Mesh. A conexão será reiniciada ao aplicar.',
+  'zt_mesh_warning':
+      'Outros dispositivos da organização poderão acessar serviços neste dispositivo via Cloudflare usando TCP, UDP e ping. Confira antes o firewall e as políticas da organização.',
+  'zt_private_title': 'Rede privada Zero Trust',
+  'zt_private_help':
+      'Para esta conta, insira por linha um CIDR privado ou um sufixo de domínio seguido do IP do DNS privado. Limpe para desativar. Sem novas tentativas por DNS público.',
+  'zt_private_requires':
+      'Requer VPN, CONNECT-IP e Kill Switch. O DNS e o DNS do proxy devem passar pelo túnel. Desative o proxy em cadeia.',
+  'zt_mesh_status':
+      'IP do dispositivo · Acesso via Cloudflare Mesh não verificado',
+  'warp_exit_ip': 'Versão de IP da saída do WARP',
+  'dual_stack': 'Pilha dupla (IPv4 e IPv6)',
+  'warp_exit_ip_hint':
+      'Aplica-se apenas à saída do WARP. As preferências do endpoint, as conexões diretas e a saída do proxy em cadeia não mudam.',
   'warp_dns_type': 'DNS do WARP',
   'warp_dns_bootstrap_optional': 'Opcional',
   'warp_dns_plain': 'DNS comum',
@@ -10,6 +26,8 @@ const Map<String, String> kPtCatalog = <String, String>{
   'warp_dns_invalid_name': 'Digite o nome do servidor',
   'warp_dns_invalid_path': 'Digite um caminho válido',
   'warp_dns_invalid_bootstrap': 'Digite de 1 a 8 endereços IP',
+  'warp_dns_ipv4_required':
+      'O modo somente IPv4 do WARP exige pelo menos um endereço DNS IPv4.',
 
   'disable_quic': "Desativar QUIC",
   'disable_quic_managed': 'Gerenciado automaticamente por esta conexão',
@@ -18,6 +36,8 @@ const Map<String, String> kPtCatalog = <String, String>{
   'disable_quic_unsupported':
       'O bloqueio de QUIC não está disponível no momento. Reinicie o Usque; se continuar indisponível, procure atualizações em Configurações.',
   'technical_details': 'Detalhes técnicos',
+  'diag_skip_unobserved':
+      'Os dados necessários para esta verificação não estavam disponíveis nesta sessão.',
   'diag_skip_disconnected': 'Conecte-se para executar esta verificação.',
   'diag_skip_disabled': 'Este recurso está desativado.',
   'diag_skip_unsupported':
@@ -40,6 +60,8 @@ const Map<String, String> kPtCatalog = <String, String>{
   'tray_connect_profile': 'Conectar a conta atual',
   'tray_disconnect_profile': 'Desconectar a conta atual',
   'tray_disconnect_exit': 'Desconectar e sair',
+  'notice_session_ended':
+      'O Usque perdeu contato com o processo em segundo plano e a conexão foi interrompida. Selecione Conectar para tentar de novo.',
   'notice_connection_interrupted':
       'A conexão foi interrompida. O Usque está tentando restaurá-la.',
   'notice_connection_failed':
@@ -364,7 +386,7 @@ const Map<String, String> kPtCatalog = <String, String>{
       'Verifique problemas de conexão, exporte registros e gerencie os dados locais.',
   'engine_status': 'Informações da conexão',
   'version': 'Versão',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Logs locais',
   'export_diagnostics': 'Exportar pacote de diagnóstico',
   'diagnostics_saved': 'Pacote de diagnóstico salvo em',
@@ -470,6 +492,8 @@ const Map<String, String> kPtCatalog = <String, String>{
   'diag_summary_passed': 'Aprovadas {count}',
   'diag_summary_warnings': 'Avisos {count}',
   'diag_summary_failed': 'Com falha {count}',
+  'diag_physical_inferred':
+      'O Usque deduziu a rota de rede pela conexão atual sem verificar diretamente a interface física. Se a conexão funciona, nenhuma ação é necessária.',
   'diag_summary_skipped': 'Ignoradas {count}',
   'diag_check_results': 'Resultados das verificações',
   'diag_check_results_empty':
@@ -691,4 +715,63 @@ const Map<String, String> kPtCatalog = <String, String>{
       "As regras de bloqueio de anúncios estão indisponíveis. As conexões e as regras personalizadas continuam disponíveis.",
   "routing_pending": "As regras baixadas entram em vigor após reconectar.",
   'routing_current': "Conexão atual",
+  'tunnelIntro':
+      "Compartilhe um serviço local ou uma rede privada pelo Cloudflare. Ao sair do Usque, o compartilhamento será interrompido.",
+  'tunnelInstall': "Baixar conector assinado",
+  'tunnelImport': "Importar conector assinado",
+  'tunnelPath': "Caminho do pacote local",
+  'tunnelMissing': "Conector não baixado",
+  'tunnelHost': "Novo host",
+  'tunnelPrivate': "Rede privada",
+  'tunnelPublic': "Site público",
+  'tunnelAccess': "Site com Cloudflare Access",
+  'tunnelManaged': "Criar recursos dedicados da Cloudflare",
+  'tunnelExisting': "Usar um túnel existente",
+  'tunnelRules': "Uma regra por linha · CIDR TCP/UDP porta ou intervalo",
+  'tunnelOrigin': "IP e porta locais",
+  'tunnelTeam': "Nome da equipe",
+  'tunnelEmails': "E-mails permitidos, separados por vírgulas",
+  'tunnelEgress': "Conexão com a Cloudflare",
+  'tunnelPhysical': "Rede física · porta 7844",
+  'tunnelWarp': "Somente via WARP",
+  'tunnelReview': "Revisar compartilhamento",
+  'tunnelConfirm':
+      "Somente os destinos locais aprovados estarão acessíveis. Pessoas com acesso poderão usar esses serviços.",
+  'tunnelWarnPublic':
+      "Qualquer pessoa na Internet pode acessar este site sem fazer login.",
+  'tunnelWarnPrivate':
+      "Outros dispositivos da sua organização podem ter acesso a essas portas. Confira as políticas do Gateway.",
+  'tunnelWarnAccess':
+      "Somente os e-mails listados com credenciais válidas do Cloudflare Access são permitidos.",
+  'tunnelCreate': "Criar recursos na nuvem",
+  'tunnelRemove': "Excluir recursos na nuvem",
+  'tunnelStopAll': "Parar todos os compartilhamentos",
+  'tunnelVerifiedAbsent':
+      'Confirmei no Cloudflare que o recurso acima não existe. Apagar o registro se a próxima consulta também não o encontrar.',
+  'tunnelRemoveWarn':
+      "Excluir os recursos da Cloudflare criados para este host? Se apenas parar de compartilhar, os recursos serão mantidos.",
+  'tunnelFailed':
+      "Compartilhamento indisponível. Confira as configurações e a rede.",
+  'tunnelInvalid': 'Verifique os campos obrigatórios e o formato.',
+  'tunnelSecret':
+      "Salvo no cofre de credenciais do sistema. Deixe em branco para reutilizar.",
+  'tunnelTemporary': "Usado uma única vez e nunca salvo.",
+  'tunnelOnline': "Conector online",
+  'tunnelUnverified': "Acesso externo não verificado",
+  'tunnelLocal': "Serviço local acessível",
+  'tunnelRunning': "Compartilhamentos ativos",
+  'tunnelStopped': "Parado",
+  'tunnelStart': "Iniciar compartilhamento",
+  'tunnelStop': "Parar de compartilhar",
+  'tunnelPending': "Aguardando a Cloudflare",
+  'tunnelRecovery': "Revise os recursos na nuvem",
+  'tunnelExit':
+      "Mantenha o Usque em execução na bandeja do sistema para continuar compartilhando.",
+  'tunnelAcknowledge': "Entendo quem pode acessar este serviço.",
+  'tunnelOffline': "Salvar sem iniciar",
+  'tunnelDelete': "Excluir host",
+  'tunnelDeleteWarn': "Remover deste dispositivo o host e o token salvo?",
+  'tunnelAddress': 'Nome de host público',
+  'tunnelName': 'Nome',
+  'tunnelUnknown': "Indisponível nesta versão do Usque",
 };

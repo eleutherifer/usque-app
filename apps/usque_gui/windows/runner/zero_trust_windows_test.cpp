@@ -1,5 +1,6 @@
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -458,6 +459,136 @@ void enginePipeReadinessUsesAnOverallDeadline() {
          "enginePipeReadinessUsesAnOverallDeadline.bounded");
 }
 
+// A single pending instance wakes multiple waiters. Only one of them
+// gets that handle. Each request must still reach the server exactly once.
+void competingControlClientsDoNotReplayFrames() {
+  constexpr size_t kClients = 6;
+  const std::string name = TestPipeName("competing");
+  const auto wide = Wide(name);
+  HANDLE server = ::CreateNamedPipeW(
+      wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT |
+          PIPE_REJECT_REMOTE_CLIENTS,
+      1, 4096, 4096, 0, nullptr);
+  Expect(server != INVALID_HANDLE_VALUE, "controlCompetition.create");
+  if (server == INVALID_HANDLE_VALUE) return;
+
+  std::atomic<size_t> ready{0};
+  std::atomic<bool> start{false};
+  std::vector<EngineIpcResult> responses(kClients);
+  std::vector<std::thread> clients;
+  for (size_t i = 0; i < kClients; ++i) {
+    clients.emplace_back([&, i]() {
+      ++ready;
+      while (!start.load()) std::this_thread::yield();
+      responses[i] = ExchangeEngineFrame(
+          name, {0, 0, 0, 1, static_cast<uint8_t>(i)}, 5000);
+    });
+  }
+  while (ready.load() != kClients) std::this_thread::yield();
+  start.store(true);
+  std::vector<int> seen(kClients);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  size_t answered = 0;
+  bool awaiting_close = false;
+  // Let the last client drain its reply within the same server deadline.
+  while ((answered < kClients || awaiting_close) &&
+         std::chrono::steady_clock::now() < deadline) {
+    DWORD available = 0;
+    if (!::PeekNamedPipe(server, nullptr, 0, nullptr, &available, nullptr)) {
+      const DWORD error = ::GetLastError();
+      if (error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA) {
+        ::DisconnectNamedPipe(server);
+        awaiting_close = false;
+      }
+      ::ConnectNamedPipe(server, nullptr);
+    } else if (!awaiting_close && available >= 5) {
+      uint8_t bytes[5]{};
+      DWORD count = 0;
+      if (!::ReadFile(server, bytes, 5, &count, nullptr) || count != 5 ||
+          bytes[3] != 1 || bytes[4] >= kClients) {
+        break;
+      }
+      ++seen[bytes[4]];
+      if (!::WriteFile(server, bytes, 5, &count, nullptr) || count != 5) break;
+      ++answered;
+      awaiting_close = true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // Closing the server releases readers even on a failed exchange.
+  ::CloseHandle(server);
+  for (auto& client : clients) client.join();
+  for (size_t i = 0; i < kClients; ++i) {
+    const std::vector<uint8_t> expected{0, 0, 0, 1, static_cast<uint8_t>(i)};
+    Expect(seen[i] == 1 && responses[i].error.empty() &&
+               responses[i].response == expected,
+           "controlCompetition.singleRoundTrip");
+  }
+}
+
+// A connected Engine that never answers must not retain the caller's thread.
+// The frame is delivered once and the expired deadline is a timeout, never an
+// IPC outage that a caller could replay.
+void stalledEngineRequestEndsAtItsDeadline() {
+  const std::string name = TestPipeName("stalled");
+  const auto wide = Wide(name);
+  HANDLE server = ::CreateNamedPipeW(
+      wide.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT |
+          PIPE_REJECT_REMOTE_CLIENTS,
+      1, 4096, 4096, 0, nullptr);
+  Expect(server != INVALID_HANDLE_VALUE, "stalledEngineRequest.create");
+  if (server == INVALID_HANDLE_VALUE) return;
+
+  EngineIpcResult result;
+  std::chrono::steady_clock::duration elapsed{};
+  std::thread client([&]() {
+    const auto started = std::chrono::steady_clock::now();
+    result = ExchangeEngineFrame(name, {0, 0, 0, 1, 7}, 300);
+    elapsed = std::chrono::steady_clock::now() - started;
+  });
+  bool received = false;
+  const auto server_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!received && std::chrono::steady_clock::now() < server_deadline) {
+    ::ConnectNamedPipe(server, nullptr);
+    DWORD available = 0;
+    if (::PeekNamedPipe(server, nullptr, 0, nullptr, &available, nullptr) &&
+        available >= 5) {
+      uint8_t bytes[5]{};
+      DWORD count = 0;
+      received = ::ReadFile(server, bytes, 5, &count, nullptr) && count == 5 &&
+                 bytes[3] == 1 && bytes[4] == 7;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // Never answer. Only the client's own deadline may end its read.
+  client.join();
+  ::CloseHandle(server);
+  Expect(received, "stalledEngineRequest.frameDelivered");
+  Expect(result.timed_out && result.response.empty() && !result.error.empty(),
+         "stalledEngineRequest.timedOut");
+  Expect(elapsed >= std::chrono::milliseconds(250),
+         "stalledEngineRequest.waited");
+  Expect(elapsed < std::chrono::seconds(3), "stalledEngineRequest.bounded");
+}
+
+void invalidExchangeDeadlinesAreRejected() {
+  const std::string name = TestPipeName("deadline");
+  const EngineIpcResult zero = ExchangeEngineFrame(name, {0, 0, 0, 1, 7}, 0);
+  Expect(!zero.timed_out && zero.error.find("timeout is invalid") !=
+                                std::string::npos,
+         "invalidExchangeDeadline.zero");
+  const EngineIpcResult excessive =
+      ExchangeEngineFrame(name, {0, 0, 0, 1, 7}, 30 * 60 * 1000 + 1);
+  Expect(!excessive.timed_out &&
+             excessive.error.find("timeout is invalid") != std::string::npos,
+         "invalidExchangeDeadline.excessive");
+}
+
 void engineEventPipeReadsFramesWithReadOnlyClientAccess() {
   const std::string pipe_name = TestPipeName("stream.events");
   const std::wstring pipe_name_wide = Wide(pipe_name);
@@ -785,6 +916,9 @@ int main() {
   temporaryAssociationRestoresPreviousHandler();
   enginePipeReadinessRetriesAInitiallyMissingPipe();
   enginePipeReadinessUsesAnOverallDeadline();
+  competingControlClientsDoNotReplayFrames();
+  stalledEngineRequestEndsAtItsDeadline();
+  invalidExchangeDeadlinesAreRejected();
   engineEventPipeReadsFramesWithReadOnlyClientAccess();
   engineEventPipeReportsTruncatedBody();
   engineEventPipeReportsFatalValidationErrors();

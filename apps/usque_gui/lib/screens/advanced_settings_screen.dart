@@ -14,6 +14,7 @@ import '../widgets/context_help_button.dart';
 import '../widgets/controller_selector.dart';
 import '../widgets/direct_dns_editor.dart';
 import '../widgets/endpoint_fields.dart';
+import '../widgets/exit_region.dart';
 import '../widgets/save_changes_bar.dart';
 import '../widgets/tv_text_input.dart';
 import '../widgets/unsaved_changes_guard.dart';
@@ -37,6 +38,8 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
   late final TextEditingController _port;
   late final TextEditingController _sni;
   late final TextEditingController _mtu;
+  final _privateNetwork = TextEditingController();
+  bool _meshInbound = false;
   late final TextEditingController _masqueConnections;
   late final TextEditingController _dnsV4;
   late final TextEditingController _dnsV6;
@@ -52,6 +55,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
   String? _endpointSubscriptionId;
   late bool _allowLan;
   late bool _disableQuic;
+  late bool _warpIpv4Only;
   late DirectDnsSettings _directDns;
   late WarpDnsSettings _warpDns;
   late DnsMode _dnsMode;
@@ -126,6 +130,9 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
     _usingPreset ? _presetRegion.name : '',
     _masqueConnections.text,
     _usingSubscription ? (_endpointSubscriptionId ?? '') : '',
+    _privateNetwork.text.trim(),
+    _meshInbound,
+    _warpIpv4Only,
   ];
   bool get _dirty => !listEquals(_values, _baseline);
 
@@ -334,6 +341,8 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
     _sni.text = profile.sni;
     _mtu.text = profile.mtu.toString();
     _masqueConnections.text = profile.masqueConnections.toString();
+    _privateNetwork.text = profile.privateNetwork;
+    _meshInbound = profile.meshInbound;
     _dnsV4.text = profile.dnsIpv4;
     _dnsV6.text = profile.dnsIpv6;
     _transport = profile.transport;
@@ -351,6 +360,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
     _presetRegion = profile.endpointPresetRegion ?? EndpointPresetRegion.us;
     _allowLan = profile.allowLan;
     _disableQuic = profile.disableQuic;
+    _warpIpv4Only = profile.warpIpv4Only;
     _directDns = profile.directDns;
     _warpDns = profile.warpDns;
     _dnsMode = profile.dnsMode;
@@ -372,6 +382,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
       _sni,
       _mtu,
       _masqueConnections,
+      _privateNetwork,
       _dnsV4,
       _dnsV6,
     ]) {
@@ -499,7 +510,16 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
                 title: null,
                 message: strings.get('advanced_warning'),
               ),
+              if (widget.controller.engineCapabilities?.warpIpv4Only == true)
+                _warpExitSection(),
               _warpDnsSection(),
+              if (_zeroTrustEndpointIpsManaged &&
+                  widget
+                          .controller
+                          .engineCapabilities
+                          ?.zeroTrustPrivateNetwork ==
+                      true)
+                _privateNetworkSection(),
               DirectDnsEditor(
                 key: _directDnsKey,
                 grouped: true,
@@ -578,6 +598,138 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
     );
   }
 
+  Future<void> _setMeshInbound(bool value) async {
+    if (_saving || _editingAccountId != widget.controller.activeProfile.id) {
+      return;
+    }
+    if (value) {
+      final strings = widget.controller.strings;
+      final generation = _endpointEditGeneration;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => UsqueDialog(
+          icon: LucideIcons.network,
+          title: strings.get('zt_mesh_inbound'),
+          width: 440,
+          content: Text(strings.get('zt_mesh_warning')),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(strings.get('cancel')),
+            ),
+            FilledButton(
+              key: const ValueKey('zt-mesh-confirm'),
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(strings.get('continue')),
+            ),
+          ],
+        ),
+      );
+      if (!mounted ||
+          confirmed != true ||
+          generation != _endpointEditGeneration ||
+          !_zeroTrustEndpointIpsManaged ||
+          widget.controller.engineCapabilities?.meshInbound != true) {
+        return;
+      }
+    }
+    _meshInbound = value;
+    _edited();
+  }
+
+  Widget _privateNetworkSection() {
+    final strings = widget.controller.strings;
+    final profile = widget.controller.activeProfile;
+    return FormGroup(
+      title: strings.get('zt_private_title'),
+      children: [
+        if (widget.controller.engineCapabilities?.meshInbound == true) ...[
+          SwitchListTile(
+            key: const ValueKey('zt-mesh-inbound'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(strings.get('zt_mesh_inbound')),
+            subtitle: Text(strings.get('zt_mesh_hint')),
+            value: _meshInbound,
+            onChanged: _saving ? null : _setMeshInbound,
+          ),
+          const SizedBox(height: 12),
+        ],
+        HintText(strings.get('zt_private_help')),
+        const SizedBox(height: 12),
+        tvTextFormField(
+          key: const ValueKey('zt-private-network'),
+          enabled: !_saving,
+          controller: _privateNetwork,
+          textDirection: TextDirection.ltr,
+          minLines: 3,
+          maxLines: 8,
+          maxLength: 4096,
+          autocorrect: false,
+          enableSuggestions: false,
+          keyboardType: TextInputType.multiline,
+          onChanged: (_) => _edited(),
+          decoration: InputDecoration(
+            labelText: 'CIDR / Split DNS',
+            hintText: '10.20.0.0/16\nhome.arpa 10.20.0.53',
+            hintTextDirection: TextDirection.ltr,
+            errorMaxLines: 8,
+          ),
+          validator: (value) {
+            if (!_meshInbound && (value == null || value.trim().isEmpty)) {
+              return null;
+            }
+            if (!profile.frontends.tunnel ||
+                !profile.killSwitch ||
+                profile.chainEnabled ||
+                _dataPlane != DataPlaneMode.connectIp ||
+                _dnsMode != DnsMode.tunnel ||
+                _proxy.dnsMode != ProxyDnsMode.remote) {
+              return strings.get('zt_private_requires');
+            }
+            return null;
+          },
+        ),
+        const SizedBox(height: 8),
+        HintText(strings.get('zt_private_requires')),
+      ],
+    );
+  }
+
+  Widget _warpExitSection() {
+    final strings = widget.controller.strings;
+    return FormGroup(
+      title: strings.get('warp_exit_ip'),
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) => SegmentedButton<bool>(
+            key: const ValueKey('warp-exit-ip'),
+            direction:
+                constraints.maxWidth < 480 ||
+                    MediaQuery.textScalerOf(context).scale(1) > 1.3
+                ? Axis.vertical
+                : Axis.horizontal,
+            segments: [
+              ButtonSegment(
+                value: false,
+                label: Text(strings.get('dual_stack')),
+              ),
+              ButtonSegment(value: true, label: Text(strings.get('ipv4_only'))),
+            ],
+            selected: {_warpIpv4Only},
+            onSelectionChanged: _saving
+                ? null
+                : (selection) {
+                    _warpIpv4Only = selection.single;
+                    _edited();
+                  },
+          ),
+        ),
+        const SizedBox(height: 8),
+        HintText(strings.get('warp_exit_ip_hint')),
+      ],
+    );
+  }
+
   Widget _warpDnsSection() {
     final strings = widget.controller.strings;
     return FormGroup(
@@ -586,6 +738,8 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
         WarpDnsEditor(
           key: _warpDnsKey,
           value: _warpDns,
+          ipv4Only:
+              _warpIpv4Only && !widget.controller.activeProfile.chainEnabled,
           resetRevision: _dnsResetRevision,
           enabled: !_saving,
           encryptedAvailable:
@@ -607,6 +761,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
                 focusNode: _focus[4],
                 enabled: !_saving,
                 controller: _dnsV4,
+                textDirection: TextDirection.ltr,
                 onChanged: (_) => _edited(),
                 decoration: InputDecoration(labelText: strings.get('dns_ipv4')),
                 validator: (value) =>
@@ -617,6 +772,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
                 focusNode: _focus[5],
                 enabled: !_saving,
                 controller: _dnsV6,
+                textDirection: TextDirection.ltr,
                 onChanged: (_) => _edited(),
                 decoration: InputDecoration(labelText: strings.get('dns_ipv6')),
                 validator: (value) =>
@@ -711,6 +867,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
               focusNode: _focus[0],
               enabled: !_saving,
               controller: _endpointV4,
+              textDirection: TextDirection.ltr,
               onChanged: (_) => _edited(),
               readOnly: managed && !_ztEndpointsUnlocked,
               decoration: InputDecoration(
@@ -725,6 +882,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
               focusNode: _focus[1],
               enabled: !_saving,
               controller: _endpointV6,
+              textDirection: TextDirection.ltr,
               onChanged: (_) => _edited(),
               readOnly: managed && !_ztEndpointsUnlocked,
               decoration: InputDecoration(
@@ -748,6 +906,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
               focusNode: _focus[2],
               enabled: !_saving,
               controller: _port,
+              textDirection: TextDirection.ltr,
               onChanged: (_) => _edited(),
               keyboardType: TextInputType.number,
               inputFormatters: <TextInputFormatter>[
@@ -775,6 +934,7 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
               focusNode: _focus[3],
               enabled: !_saving,
               controller: _sni,
+              textDirection: TextDirection.ltr,
               onChanged: (_) => _edited(),
               keyboardType: TextInputType.url,
               decoration: InputDecoration(labelText: strings.get('sni')),
@@ -816,6 +976,10 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
     return FormGroup(
       title: strings.get('transport'),
       children: <Widget>[
+        if (widget.controller.activeProfile.regionEnabled) ...[
+          HintText(regionRuntimeHint(strings, widget.controller.activeProfile)),
+          const SizedBox(height: 12),
+        ],
         LayoutBuilder(
           builder: (context, constraints) => SegmentedButton<String>(
             direction:
@@ -912,17 +1076,20 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
           key: ValueKey('tls-fingerprint-$_tlsFingerprint'),
           style: FieldDropdown.valueStyle(context),
           iconSize: FieldDropdown.iconSize,
-          initialValue: _tlsFingerprint,
+          initialValue: _tlsFingerprint.withPq(false),
           isExpanded: true,
           decoration: FieldDropdown.decoration(
             context,
             labelText: strings.get('tls_fingerprint'),
           ),
           items: TlsFingerprint.values
+              .where((value) => !value.requirePq)
               .map(
                 (value) => DropdownMenuItem(
                   value: value,
-                  enabled: supported.contains(value),
+                  enabled: supported.contains(
+                    value.withPq(_tlsFingerprint.requirePq),
+                  ),
                   child: Text(
                     value == TlsFingerprint.defaultProfile
                         ? 'unsafe'
@@ -935,7 +1102,11 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
               ? null
               : (value) {
                   if (value == null) return;
-                  setState(() => _tlsFingerprint = value);
+                  setState(
+                    () => _tlsFingerprint = value.withPq(
+                      _tlsFingerprint.requirePq,
+                    ),
+                  );
                   _edited();
                 },
         ),
@@ -946,6 +1117,29 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
                 ? 'tls_fingerprint_unsupported'
                 : 'tls_fingerprint_help',
           ),
+        ),
+        SwitchListTile(
+          key: const ValueKey('require-pq-switch'),
+          contentPadding: EdgeInsets.zero,
+          title: Text(strings.get('tls_require_pq')),
+          subtitle: Text(
+            supported.contains(_tlsFingerprint.withPq(true))
+                ? strings.get('tls_require_pq_help')
+                : strings.get('tls_fingerprint_unsupported'),
+          ),
+          value: _tlsFingerprint.requirePq,
+          onChanged:
+              _saving ||
+                  !supported.contains(
+                    _tlsFingerprint.withPq(!_tlsFingerprint.requirePq),
+                  )
+              ? null
+              : (value) {
+                  setState(
+                    () => _tlsFingerprint = _tlsFingerprint.withPq(value),
+                  );
+                  _edited();
+                },
         ),
       ],
     );
@@ -983,7 +1177,8 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
           session != null &&
           session != controller.sharedNetwork.congestionControl;
       final h2 =
-          (_dataPlane == DataPlaneMode.connectIp &&
+          (!controller.activeProfile.regionEnabled &&
+              _dataPlane == DataPlaneMode.connectIp &&
               _transport == TransportPolicy.http2) ||
           const [
             'h2',
@@ -1024,7 +1219,8 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
                 .toList(),
         onChanged:
             _saving ||
-                (_dataPlane == DataPlaneMode.connectIp &&
+                (!controller.activeProfile.regionEnabled &&
+                    _dataPlane == DataPlaneMode.connectIp &&
                     _transport == TransportPolicy.http2) ||
                 algorithms.isEmpty
             ? null
@@ -1264,9 +1460,12 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
       'endpoint.preset_region',
       'masque_connections',
       'endpoint.subscription_id',
+      'private_network',
+      'mesh_inbound',
+      'warp_ipv4_only',
     ];
     final selectedManual =
-        _baseline.last != '' &&
+        _baseline[26] != '' &&
         !_usingSubscription &&
         !_usingPreset &&
         _endpointSelection == EndpointSelection.custom;
@@ -1281,48 +1480,74 @@ class _AdvancedSettingsScreenState extends State<AdvancedSettingsScreen> {
       // subscription. Both sources may already show the same mode and IPs.
       if (selectedManual) 'endpoint.preset_region',
     }.toList();
+    final target = profile.copyWith(
+      id: _editingAccountId,
+      transport: _transport,
+      dataPlane: _dataPlane,
+      congestionControl: _congestionControl,
+      privateNetwork: _privateNetwork.text.trim(),
+      meshInbound: _meshInbound,
+      masqueConnections: int.parse(_masqueConnections.text),
+      tlsFingerprint: _tlsFingerprint,
+      ipPolicy: _ipPolicy,
+      endpointSelection: endpointIpsManaged
+          ? EndpointSelection.custom
+          : _endpointSelection,
+      endpointPresetRegion: _usingPreset ? _presetRegion : null,
+      clearEndpointPresetRegion: !_usingPreset,
+      endpointSubscriptionId: _usingSubscription
+          ? _endpointSubscriptionId
+          : null,
+      clearEndpointSubscriptionId: !_usingSubscription,
+      endpointIpv4: preserveEndpointIps
+          ? profile.endpointIpv4
+          : _endpointV4.text.trim(),
+      endpointIpv6: preserveEndpointIps
+          ? profile.endpointIpv6
+          : _endpointV6.text.trim(),
+      endpointPort: _usingSubscription
+          ? profile.endpointPort
+          : int.parse(_port.text),
+      sni: _sni.text.trim(),
+      mtu: int.parse(_mtu.text),
+      dnsIpv4: _warpDns.mode == WarpDnsMode.plain
+          ? _dnsV4.text.trim()
+          : profile.dnsIpv4,
+      dnsIpv6: _warpDns.mode == WarpDnsMode.plain
+          ? _dnsV6.text.trim()
+          : profile.dnsIpv6,
+      allowLan: _allowLan,
+      disableQuic: _disableQuic,
+      warpIpv4Only: _warpIpv4Only,
+      directDns: _directDns,
+      warpDns: _warpDns,
+      dnsMode: _dnsMode,
+      proxy: _proxy.copyWith(authUsername: profile.proxy.authUsername),
+    );
+    if (target.regionEnabled &&
+        changedFields.any(
+          const {
+            'transport',
+            'data_plane',
+            'masque_connections',
+            'proxy.dns_mode',
+          }.contains,
+        )) {
+      if (!mounted ||
+          !await confirmExitChange(
+            context,
+            widget.controller.strings,
+            regionRuntimeHint(widget.controller.strings, target),
+          ) ||
+          !mounted ||
+          widget.controller.activeProfile.id != target.id ||
+          widget.controller.activeProfile.exitRegion != target.exitRegion) {
+        if (mounted) setState(() => _saving = false);
+        return;
+      }
+    }
     final saved = await widget.controller.saveNetwork(
-      profile.copyWith(
-        id: _editingAccountId,
-        transport: _transport,
-        dataPlane: _dataPlane,
-        congestionControl: _congestionControl,
-        masqueConnections: int.parse(_masqueConnections.text),
-        tlsFingerprint: _tlsFingerprint,
-        ipPolicy: _ipPolicy,
-        endpointSelection: endpointIpsManaged
-            ? EndpointSelection.custom
-            : _endpointSelection,
-        endpointPresetRegion: _usingPreset ? _presetRegion : null,
-        clearEndpointPresetRegion: !_usingPreset,
-        endpointSubscriptionId: _usingSubscription
-            ? _endpointSubscriptionId
-            : null,
-        clearEndpointSubscriptionId: !_usingSubscription,
-        endpointIpv4: preserveEndpointIps
-            ? profile.endpointIpv4
-            : _endpointV4.text.trim(),
-        endpointIpv6: preserveEndpointIps
-            ? profile.endpointIpv6
-            : _endpointV6.text.trim(),
-        endpointPort: _usingSubscription
-            ? profile.endpointPort
-            : int.parse(_port.text),
-        sni: _sni.text.trim(),
-        mtu: int.parse(_mtu.text),
-        dnsIpv4: _warpDns.mode == WarpDnsMode.plain
-            ? _dnsV4.text.trim()
-            : profile.dnsIpv4,
-        dnsIpv6: _warpDns.mode == WarpDnsMode.plain
-            ? _dnsV6.text.trim()
-            : profile.dnsIpv6,
-        allowLan: _allowLan,
-        disableQuic: _disableQuic,
-        directDns: _directDns,
-        warpDns: _warpDns,
-        dnsMode: _dnsMode,
-        proxy: _proxy.copyWith(authUsername: profile.proxy.authUsername),
-      ),
+      target,
       changedFields: changedFields,
     );
     if (!mounted) return;

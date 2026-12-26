@@ -9,6 +9,24 @@ import org.junit.Test
 
 class ChainProfileFieldsTest {
     @Test
+    fun regionHelperReceiptsDistinguishInheritedAutomaticAndPinnedProtonServers() {
+        val helper =
+            JSONObject()
+                .put("enabled", true)
+                .put("source", "proton_vpn")
+                .put("profile_id", "account")
+                .put("revision", "revision")
+        val region = JSONObject().put("enabled", true).put("country", "US").put("custom", helper)
+        val profile = JSONObject().put("exit_region", region)
+        val keys =
+            listOf(null, "", "server-1", "server-2", "null").map {
+                helper.put("proton_server_id", it)
+                ChainProfileFields.selection(profile)
+            }
+        assertEquals(5, keys.toSet().size)
+    }
+
+    @Test
     fun protonServerChangesAreDifferentSelectionsIncludingAutomaticAndInheritance() {
         val chain =
             JSONObject()
@@ -65,6 +83,18 @@ class ChainProfileFieldsTest {
         assertFalse(second == ChainProfileFields.selection(profile))
         val reordered = JSONObject().put("vpn_gate", profile.getJSONObject("vpn_gate")).put("chain_exit", chain)
         assertEquals(ChainProfileFields.selection(profile), ChainProfileFields.selection(reordered))
+    }
+
+    @Test
+    fun aCountryIsItsOwnSelectionAndNeverMatchesAnotherCountryOrServer() {
+        val gate = JSONObject().put("enabled", true).put("country", "JP")
+        val profile = JSONObject().put("vpn_gate", gate)
+        val japan = ChainProfileFields.selection(profile)
+        gate.put("country", "KR")
+        val korea = ChainProfileFields.selection(profile)
+        gate.remove("country")
+        gate.put("selection", JSONObject().put("server_id", "first").put("config_sha256", "a"))
+        assertEquals(3, setOf(japan, korea, ChainProfileFields.selection(profile)).size)
     }
 
     @Test

@@ -170,7 +170,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // Host-side Android unit tests otherwise resolve org.json to framework stubs.
     // Keep the real implementation test-only; Android still supplies it at runtime.
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
     // Flutter's Android plugin resolves this Kotlin metadata artifact late
     // while merging assets. Declare it explicitly so strict dependency
     // locking covers the same graph during both reports and real builds.
@@ -240,7 +240,7 @@ fun registerRustAndroidBuild(
         rootProject.fileTree("../../../third_party/boring-sys-4.22.0"),
         rootProject.fileTree("../../../third_party/ts_netstack_smoltcp-0.7.1"),
         rootProject.fileTree("../../../third_party/smoltcp-0.14.0"),
-        rootProject.fileTree("../../../third_party/quiche-0.30.1"),
+        rootProject.fileTree("../../../third_party/quiche-0.30.2"),
         rootProject.fileTree("../../../third_party/x25519-dalek-2.0.1"),
         rootProject.fileTree("../../../third_party/openvpn3-3.11.8"),
         rootProject.file("../../../tool/openvpn_sources.json"),

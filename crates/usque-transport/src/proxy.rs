@@ -52,10 +52,7 @@ impl ProxyRuntime {
     pub async fn replace_gate(
         &mut self,
         profile: &Profile,
-        selected: Option<(
-            usque_core::vpngate::ServerSummary,
-            usque_core::vpngate::PreparedProfile,
-        )>,
+        selected: Option<crate::GateSelection>,
         policy: Arc<GeoDirectPolicy>,
         status: tokio::sync::watch::Sender<usque_core::vpngate::GateStatus>,
         cancellation: &tokio_util::sync::CancellationToken,
@@ -80,6 +77,9 @@ impl ProxyRuntime {
     }
     pub fn gate_status(&self) -> usque_core::vpngate::GateStatus {
         self.inner().gate_status()
+    }
+    pub fn region_helper_country(&self) -> Option<String> {
+        self.inner().underlay_monitor().region_helper_country()
     }
     fn inner(&self) -> &DataPlaneRuntime {
         self.runtime.as_ref().expect("proxy MASQUE runtime")

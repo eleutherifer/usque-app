@@ -17,6 +17,7 @@ import 'diagnostics_screen.dart';
 import 'geo_direct_settings_screen.dart';
 import 'network_quality_screen.dart';
 import 'per_app_proxy_screen.dart';
+import 'tunnel_hosts_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({required this.controller, super.key});
@@ -30,6 +31,15 @@ class SettingsScreen extends StatefulWidget {
 class _SettingsScreenState extends State<SettingsScreen> {
   bool _savingKillSwitch = false;
   AppController get controller => widget.controller;
+
+  Future<void> _savePreference(Future<bool> result) async {
+    if (await result || !mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(controller.strings.get('operation_failed'))),
+      );
+  }
 
   Future<void> _setKillSwitch(bool value) async {
     if (_savingKillSwitch || controller.networkShortcutsLocked) return;
@@ -150,6 +160,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ContentGroup(
                   title: strings.get('proxy_routing_group'),
                   children: [
+                    if (desktop && controller.supportsTunnelHosting)
+                      LinkRow(
+                        icon: LucideIcons.cloud,
+                        title: 'Cloudflare Tunnel',
+                        subtitle: controller.activeTunnelHosts == 0
+                            ? strings.get('tunnelIntro')
+                            : '${strings.get('tunnelRunning')} · ${controller.activeTunnelHosts}',
+                        onTap: () => _open(
+                          context,
+                          TunnelHostsScreen(controller: controller),
+                        ),
+                      ),
                     LinkRow(
                       icon: LucideIcons.route,
                       title: strings.get('geo_direct'),
@@ -159,27 +181,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         GeoDirectSettingsScreen(controller: controller),
                       ),
                     ),
-                    if (android)
+                    if (android || controller.supportsDesktopPerApp)
                       LinkRow(
                         icon: LucideIcons.layers3,
                         title: strings.get('per_app_proxy'),
-                        subtitle: switch (controller.perAppProxy.mode) {
-                          PerAppMode.off => strings.get('per_app_proxy_off'),
-                          PerAppMode.include =>
-                            strings
-                                .get('per_app_proxy_on')
-                                .replaceAll(
-                                  '{count}',
-                                  '${controller.perAppProxy.packageNames.length}',
+                        subtitle: !android
+                            ? strings.get('desktop_per_app_selection')
+                            : switch (controller.perAppProxy.mode) {
+                                PerAppMode.off => strings.get(
+                                  'per_app_proxy_off',
                                 ),
-                          PerAppMode.exclude =>
-                            strings
-                                .get('per_app_bypass_on')
-                                .replaceAll(
-                                  '{count}',
-                                  '${controller.perAppProxy.bypassPackageNames.length}',
-                                ),
-                        },
+                                PerAppMode.include =>
+                                  strings
+                                      .get('per_app_proxy_on')
+                                      .replaceAll(
+                                        '{count}',
+                                        '${controller.perAppProxy.packageNames.length}',
+                                      ),
+                                PerAppMode.exclude =>
+                                  strings
+                                      .get('per_app_bypass_on')
+                                      .replaceAll(
+                                        '{count}',
+                                        '${controller.perAppProxy.bypassPackageNames.length}',
+                                      ),
+                              },
                         onTap: () => _open(
                           context,
                           PerAppProxyScreen(controller: controller),
@@ -223,7 +249,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           semanticLabel: strings.get('theme'),
                           value: controller.themePreference,
                           values: ThemePreference.values,
-                          onChanged: controller.setTheme,
+                          onChanged: (value) =>
+                              _savePreference(controller.setTheme(value)),
                           labelOf: (value) => strings.get(switch (value) {
                             ThemePreference.system => 'theme_system',
                             ThemePreference.light => 'theme_light',
@@ -241,7 +268,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           semanticLabel: strings.get('language'),
                           value: controller.localePreference,
                           values: LocalePreference.pickerOrder,
-                          onChanged: controller.setLocale,
+                          onChanged: (value) =>
+                              _savePreference(controller.setLocale(value)),
                           labelOf: (value) =>
                               strings.get(value.languageLabelKey),
                         ),
@@ -328,7 +356,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             strings.get('update_startup_description'),
                           ),
                           value: controller.updateChecksEnabled,
-                          onChanged: controller.setUpdateChecks,
+                          onChanged: (value) => _savePreference(
+                            controller.setUpdateChecks(value),
+                          ),
                         ),
                         const SizedBox(height: 6),
                         _UpdateActions(controller: controller),
@@ -438,7 +468,6 @@ class _UpdateActions extends StatelessWidget {
         controller.updatePhase == UpdateOperationPhase.ready &&
         controller.downloadedUpdatePath != null;
     final String? statusKey = switch (controller.updatePhase) {
-      UpdateOperationPhase.checking => 'update_checking',
       UpdateOperationPhase.downloading => 'update_downloading',
       UpdateOperationPhase.verifying => 'update_verifying',
       UpdateOperationPhase.ready => 'update_ready',
@@ -456,7 +485,15 @@ class _UpdateActions extends StatelessWidget {
         OutlinedButton.icon(
           onPressed: controller.busy || controller.updateOperationActive
               ? null
-              : controller.checkForUpdates,
+              : () async {
+                  await controller.checkForUpdates();
+                  await WidgetsBinding.instance.endOfFrame;
+                  if (context.mounted &&
+                      controller.section == AppSection.settings &&
+                      ModalRoute.isCurrentOf(context) == true) {
+                    context.findRenderObject()?.showOnScreen();
+                  }
+                },
           icon: const Icon(LucideIcons.refreshCw),
           label: Text(strings.get('check_now')),
         ),
@@ -579,13 +616,36 @@ class _UpdateActions extends StatelessWidget {
               padding: const EdgeInsetsDirectional.only(
                 start: RowInsets.textIndent,
               ),
-              child: Text(
-                strings.get('app_version'),
-                key: const ValueKey('settings-app-version'),
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: Theme.of(context).colorScheme.onSurfaceVariant,
-                  fontFeatures: UsqueTheme.tabularFigures,
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    strings.get('app_version'),
+                    key: const ValueKey('settings-app-version'),
+                    style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                      fontFeatures: UsqueTheme.tabularFigures,
+                    ),
+                  ),
+                  if (controller.showCurrentVersion ||
+                      controller.updatePhase == UpdateOperationPhase.checking)
+                    Semantics(
+                      liveRegion: true,
+                      child: InlineStatus(
+                        label: strings.get(
+                          controller.showCurrentVersion
+                              ? 'already_latest'
+                              : 'update_checking',
+                        ),
+                        tone: controller.showCurrentVersion
+                            ? StatusTone.success
+                            : StatusTone.neutral,
+                        icon: controller.showCurrentVersion
+                            ? LucideIcons.circleCheck
+                            : LucideIcons.refreshCw,
+                      ),
+                    ),
+                ],
               ),
             );
             if (constraints.maxWidth < 280 ||

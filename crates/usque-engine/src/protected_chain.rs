@@ -87,6 +87,7 @@ impl ControlService {
             .await
             .runtime_profile(profile_id)
             .ok_or(ControlServiceError::ProfileNotFound(profile_id))?;
+        target.apply_region_transport();
         self.hydrate_profile_subscription_endpoint(&mut target)
             .await?;
         self.attach_proxy_auth(&mut target).await?;
@@ -125,16 +126,18 @@ impl ControlService {
             .await
             .map(Some);
         }
-        Box::pin(self.reconnect_protected_chain(&target, cancellation)).await
+        Box::pin(self.reconnect_protected_chain(&target, cancellation, false)).await
     }
 
     /// Called with the lifecycle lock. Returns None only when this operation is
-    /// outside the existing protected HTTP/SOCKS VPN boundary.
+    /// outside the existing protected HTTP/SOCKS VPN boundary. `recovering`
+    /// restores an established session, whose exit may take any time to return.
     #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn reconnect_protected_chain(
         &self,
         target: &Profile,
         cancellation: &tokio_util::sync::CancellationToken,
+        recovering: bool,
     ) -> Result<Option<usque_core::ConnectionSnapshot>, ControlServiceError> {
         let previous = self
             .data_plane
@@ -171,6 +174,7 @@ impl ControlService {
             let ActiveRuntime::Harness(runtime) = &mut active.runtime else {
                 unreachable!()
             };
+            drop(self.begin_region_observation());
             let result = if runtime.fail_protected_reconnect {
                 Err(ControlServiceError::PlatformVpn(
                     "injected protected replacement failure".into(),
@@ -185,8 +189,14 @@ impl ControlService {
                 .await
                 .map(Some);
         }
-        let warp_identity = self.load_warp_identity(target.id).await?;
-        let identity = usque_transport::MasqueTlsIdentity::from_warp_identity(&warp_identity)?;
+        // A keyring prompt can outlive a stop request. Only the read is
+        // cancellable here: once the runtime is taken it must be returned
+        // to its owner even if the handoff is cancelled.
+        let warp_identity = self.load_handoff_identity(target.id, cancellation).await?;
+        let identity = self.bind_region_identity(
+            usque_transport::MasqueTlsIdentity::from_warp_identity(&warp_identity)?,
+            target,
+        )?;
         let refresher = std::sync::Arc::new(crate::VaultEndpointPinRefresher {
             profile_id: target.id,
             vault: std::sync::Arc::clone(&self.vault),
@@ -208,12 +218,36 @@ impl ControlService {
                 state.transition(usque_core::ConnectionPhase::Reconnecting)?;
             }
         }
-        let mut active = self
-            .data_plane
-            .lock()
-            .await
-            .take()
-            .expect("serialized protected session");
+        let mut slot = self.data_plane.lock().await;
+        // Status readers must see either the active runtime or its exact
+        // replacement owner, including a retry of a previously prepared target.
+        #[cfg(target_os = "linux")]
+        let (replacement, _handoff_owner) = {
+            let active = slot.as_ref().expect("serialized protected session");
+            let ActiveRuntime::Vpn(runtime) = &active.runtime else {
+                unreachable!("non-test Linux VPN")
+            };
+            let (replacement, operations) = runtime.replacement(target);
+            let owner = self
+                .linux_platform
+                .lock()
+                .await
+                .track_unpublished(operations);
+            (replacement, owner)
+        };
+        if cancellation.is_cancelled() {
+            return Err(ControlServiceError::Transport(
+                usque_transport::TransportError::TunnelClosed,
+            ));
+        }
+        let mut active = slot.take().expect("serialized protected session");
+        drop(slot);
+        // A failed handoff can leave the old runtime owning protection. Its
+        // status describes the previous attempt, not the new target.
+        self.gate_status
+            .send_replace(usque_transport::GateSelection::pending_status(
+                selected.as_ref(),
+            ));
         #[cfg(target_os = "linux")]
         {
             active.session_generation = self.next_session_generation();
@@ -221,43 +255,42 @@ impl ControlService {
         let ActiveRuntime::Vpn(runtime) = &mut active.runtime else {
             unreachable!("non-test Windows VPN")
         };
-        #[cfg(windows)]
-        runtime.set_continuous_connection(self.continuous_enabled().await);
+        let gate = usque_transport::VpnGateStart {
+            continuous: self.continuous_enabled().await,
+            recovering,
+            selected,
+            status: Some(self.gate_status.clone()),
+            cancellation: cancellation.clone(),
+            region: Some(self.begin_region_observation()),
+            deadline: Some(
+                tokio::time::Instant::now() + usque_core::endpoint_connection_budget(target),
+            ),
+        };
         #[cfg(windows)]
         let result = {
             let class = usque_core::classify_reconfigure(&previous, target);
             let same_operation = previous.id == target.id
                 && !runtime.replacement_pending()
+                && target.chain_enabled()
                 && matches!(
                     class,
                     usque_core::ReconfigureClass::PersistOnly
                         | usque_core::ReconfigureClass::HotVpnGate
                 );
+            let start = crate::windows_agent::ProtectedStart {
+                profile: target,
+                identity,
+                refresher,
+                policy,
+                gate,
+            };
             if same_operation {
                 runtime
-                    .retry_protected_chain(
-                        target,
-                        identity,
-                        refresher,
-                        policy,
-                        selected,
-                        self.gate_status.clone(),
-                        cancellation,
-                        &self.windows_device,
-                    )
+                    .retry_protected_chain(start, &self.windows_device)
                     .await
             } else {
                 runtime
-                    .replace_protected_connection(
-                        target,
-                        identity,
-                        refresher,
-                        policy,
-                        selected,
-                        self.gate_status.clone(),
-                        cancellation,
-                        &self.windows_device,
-                    )
+                    .replace_protected_connection(start, &self.windows_device)
                     .await
             }
             .map_err(crate::map_windows_vpn_error)
@@ -267,20 +300,11 @@ impl ControlService {
             let _ = previous;
             let mut retired = runtime.cleanup_operations();
             let result = Box::pin(runtime.replace_connection(
-                target,
+                replacement,
                 identity,
                 refresher,
                 policy,
-                usque_transport::VpnGateStart {
-                    continuous: self.continuous_enabled().await,
-                    selected,
-                    status: Some(self.gate_status.clone()),
-                    cancellation: cancellation.clone(),
-                    deadline: Some(
-                        tokio::time::Instant::now()
-                            + usque_core::endpoint_connection_budget(target),
-                    ),
-                },
+                gate,
             ))
             .await
             .map_err(crate::linux_runtime::map_error);
@@ -308,6 +332,21 @@ impl ControlService {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    pub(super) async fn load_handoff_identity(
+        &self,
+        id: uuid::Uuid,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<usque_core::WarpIdentity, ControlServiceError> {
+        tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(ControlServiceError::Transport(
+                usque_transport::TransportError::TunnelClosed,
+            )),
+            result = self.load_warp_identity(id) => result,
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) async fn finish_protected_reconnect(
         &self,
         mut active: ActiveDataPlane,
@@ -320,10 +359,18 @@ impl ControlService {
                 active.profile_id = target.id;
                 active.frontends = target.frontends;
             }
-            active.runtime.fail_gate(GateFailure::Transport).await;
-            let mut status = active.runtime.gate_status();
-            status.stage = GateStage::Error;
-            status.failure.get_or_insert(GateFailure::Transport);
+            let mut status = self.gate_status.borrow().clone();
+            let reason = match &error {
+                ControlServiceError::Transport(usque_transport::TransportError::VpnGate(
+                    reason,
+                )) => *reason,
+                _ => status.failure.unwrap_or(GateFailure::Transport),
+            };
+            active.runtime.fail_gate(reason).await;
+            if status.stage != GateStage::Error {
+                status.mark_error(reason, Some(usque_core::vpngate::GateFailureSource::Local));
+            }
+            status.warp_stage = Some("disconnected".into());
             status.network = None;
             *self.data_plane.lock().await = Some(active);
             self.stop_gate_connection_locked(status.clone(), &error)
@@ -350,7 +397,9 @@ impl ControlService {
         let quality = active.runtime.subscribe_network_quality();
         let frontends = active.runtime.frontend_statuses(target.frontends);
         let l4 = active.runtime.l4_snapshot();
-        let reconnect_count = active.runtime.health().reconnect_count();
+        let health = active.runtime.health();
+        let reconnect_count = health.reconnect_count();
+        let helper_country = active.runtime.region_helper_country();
         let listeners = active
             .runtime
             .listeners()
@@ -367,13 +416,25 @@ impl ControlService {
             }
             state.clear_exit_info();
             state.update_data_plane(target.data_plane, l4);
-            state.mark_connected_with_gate(
-                path.transport,
-                path.endpoint_family,
-                path.ipv4_available,
-                path.ipv6_available,
-                Some(&status),
-            )?;
+            match health {
+                usque_transport::RuntimeHealth::Connected { .. } => {
+                    state.mark_connected_with_gate(
+                        path.transport,
+                        path.endpoint_family,
+                        (path.ipv4_available, path.ipv6_available),
+                        target.uses_ipv4_only_warp_exit(),
+                        Some(&status),
+                    )?;
+                }
+                usque_transport::RuntimeHealth::Failed {
+                    failure, message, ..
+                } => {
+                    state.mark_failure(failure, message);
+                }
+                usque_transport::RuntimeHealth::Connecting { .. }
+                | usque_transport::RuntimeHealth::Reconnecting { .. } => {}
+            }
+            state.update_region_helper_country(helper_country);
             state.update_frontends(frontends);
             let warnings = state.snapshot().warnings.clone();
             state.update_runtime_metadata(reconnect_count, listeners, warnings);
@@ -419,10 +480,20 @@ impl ControlService {
         #[cfg(windows)]
         self.clear_windows_connection_intent().await;
         status.stage = GateStage::Error;
+        status.warp_stage = Some("disconnected".into());
         status.network = None;
         self.gate_status.send_replace(status);
         self.mark_connection_error(error).await;
-        self.state.lock().await.update_safety_state(
+        let mut state = self.state.lock().await;
+        #[cfg(target_os = "linux")]
+        {
+            // The final runtime is stopped even while the Agent blocks egress.
+            state.clear_exit_info();
+            let count = state.snapshot().reconnect_count;
+            let warnings = state.snapshot().warnings.clone();
+            state.update_runtime_metadata(count, Vec::new(), warnings);
+        }
+        state.update_safety_state(
             if protection.is_ok() {
                 KillSwitchState::Active
             } else {
@@ -451,6 +522,7 @@ impl ControlService {
             profile_id: profile.id,
             profile: profile.clone(),
             session_generation: generation,
+            startup_exit: None,
             frontends: profile.frontends,
             connected_at: now,
             last_sample_at: now,

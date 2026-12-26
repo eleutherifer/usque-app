@@ -24,13 +24,12 @@ use usque_core::{
     ConnectionWarning, ConsumerEntitlement, ConsumerRegistrationClient,
     DirectDnsMode as ConfigDirectDnsMode, DirectDnsSettings, DnsMode, EndpointPin,
     EndpointSettings, ErrorCode, ExitInfo, FrontendKind, FrontendPhase, FrontendSettings,
-    FrontendStatus, GeoProgress, IdentityMetadata, IdentityProvider, IpPolicy, IpSbProbe,
-    KillSwitchState, LockdownState, ManagedEndpointIps, MasqueKeyPair, OperatingMode,
-    PendingIdentityReplacement, Profile, ProxyAuthCredentials, ProxyDnsMode, ProxySettings,
-    RegistrationError, RegistrationOptions, SHARED_NETWORK_SECRET_ID, SharedNetworkSettings,
-    StateMachine, Statistics, Transport, TransportFailure, TransportPolicy,
-    WarpDnsMode as ConfigWarpDnsMode, WarpDnsSettings, WarpIdentity, download_geo_rules,
-    list_geo_rules, normalize_zero_trust_team,
+    FrontendStatus, GeoProgress, IdentityMetadata, IdentityProvider, IpPolicy, KillSwitchState,
+    LockdownState, ManagedEndpointIps, MasqueKeyPair, OperatingMode, PendingIdentityReplacement,
+    Profile, ProxyAuthCredentials, ProxyDnsMode, ProxySettings, RegistrationError,
+    RegistrationOptions, SHARED_NETWORK_SECRET_ID, SharedNetworkSettings, StateMachine, Statistics,
+    Transport, TransportFailure, TransportPolicy, WarpDnsMode as ConfigWarpDnsMode,
+    WarpDnsSettings, WarpIdentity, download_geo_rules, normalize_zero_trust_team,
     storage::{ConfigStore, StoreError},
     update_all_geo_rules, validate_proxy_password, validate_proxy_username,
 };
@@ -50,10 +49,12 @@ use zeroize::Zeroizing;
 #[cfg(all(test, windows))]
 mod chain_dns_live_tests;
 mod chain_exit;
+mod clear_data;
 mod connection_evidence;
 mod continuous_connection;
 #[cfg(any(target_os = "macos", test))]
 mod data_plane_slot;
+mod legacy_auxiliary;
 #[cfg(any(target_os = "macos", test))]
 use data_plane_slot::DataPlaneSlot;
 #[cfg(not(any(target_os = "macos", test)))]
@@ -75,6 +76,7 @@ mod macos_parity_tests;
 mod maintenance;
 mod network_quality;
 mod network_settings;
+mod per_app;
 mod protected_chain;
 #[cfg(test)]
 mod protected_chain_tests;
@@ -83,6 +85,7 @@ mod proxy_network;
 mod routing;
 mod scenarios;
 mod sensitive_output;
+mod service_network;
 mod vpngate;
 #[cfg(test)]
 mod vpngate_connection_tests;
@@ -109,6 +112,8 @@ pub mod macos_agent;
 mod macos_agent_runtime;
 #[cfg(target_os = "macos")]
 pub mod macos_ipc;
+#[cfg(any(target_os = "macos", test))]
+mod macos_rpc;
 #[cfg(target_os = "macos")]
 pub mod macos_runtime;
 #[cfg(target_os = "macos")]
@@ -130,7 +135,10 @@ mod linux_observation;
 #[cfg(target_os = "linux")]
 mod linux_runtime;
 #[cfg(target_os = "linux")]
+mod linux_service;
+#[cfg(target_os = "linux")]
 mod linux_socket;
+mod tunnel_host;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix_tun_pump;
 
@@ -153,8 +161,23 @@ impl std::ops::Deref for ControlService {
     }
 }
 
+#[derive(Default)]
+struct ResetReceipts {
+    latest: Option<Uuid>,
+    completed: std::collections::HashSet<Uuid>,
+}
+
+impl ResetReceipts {
+    // UUIDv4 requests carry no ordering or expiry. Evicting even one would
+    // allow replay. Bound storage for this IPC owner and fail closed at capacity.
+    const MAX_COMPLETED: usize = 1024;
+}
+
 #[doc(hidden)]
 pub struct ControlServiceState {
+    tunnels: tunnel_host::Manager,
+    #[cfg(test)]
+    uncertain_after_writes: std::sync::atomic::AtomicUsize,
     store: ConfigStore,
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) state: Arc<Mutex<StateMachine>>,
@@ -186,8 +209,16 @@ pub struct ControlServiceState {
     diagnostics: diagnostics::DiagnosticsManager,
     retained_connection_evidence: Arc<Mutex<Option<connection_evidence::ConnectionEvidence>>>,
     diagnostics_lifecycle: Mutex<()>,
+    // Held through provider cancellation and local cleanup. Queries can wait
+    // for a matching receipt without re-entering any destructive path.
+    clear_receipt: Mutex<ResetReceipts>,
+    geo_downloads: tokio::sync::RwLock<()>,
     cache_dir: PathBuf,
     profile_dir: PathBuf,
+    per_app_store: usque_core::PerAppProxyStore,
+    per_app_epoch: Mutex<Uuid>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    chain_key_id: Uuid,
     chain_cipher: Option<Arc<dyn usque_core::chain_exit::store::ProfileCipher>>,
     geo_progress_tx: tokio::sync::broadcast::Sender<v1::GeoRulesProgress>,
     gate_directory: usque_core::vpngate::DirectoryDownloader,
@@ -203,10 +234,13 @@ pub struct ControlServiceState {
     ))]
     proton_manager: Arc<usque_transport::proton_vpn::Manager>,
     gate_status: watch::Sender<usque_core::vpngate::GateStatus>,
+    /// WARP exit region progress for the current connection. Local UI only.
+    region_status: std::sync::Mutex<watch::Receiver<Option<usque_transport::RegionProgress>>>,
     gate_supervisor: Mutex<Option<AbortOnDropHandle<()>>>,
     gate_startup_cancel: Mutex<tokio_util::sync::CancellationToken>,
     continuous_connection: Mutex<Option<continuous_connection::ConnectionIntent>>,
     proton_selection: std::sync::Mutex<usque_core::proton_vpn::ConnectionSelection>,
+    gate_history: usque_core::vpngate::country::NodeHistory,
     network_quality_tx: watch::Sender<usque_transport::NetworkQualitySnapshot>,
     network_quality_relay: Mutex<Option<AbortOnDropHandle<()>>>,
     session_generation: AtomicU64,
@@ -580,15 +614,42 @@ fn runtime_path_changed(snapshot: &ConnectionSnapshot, path: RuntimePath) -> boo
 
 impl ControlService {
     pub fn open(store: ConfigStore) -> Result<Self, ControlServiceError> {
+        let store = Self::desktop_store(store)?;
+        let store = if store.auxiliary_config_path() != store.path() {
+            store.with_scoped_cache()?
+        } else {
+            store
+        };
+        Self::open_with_vault(store, platform_vault())
+    }
+
+    pub fn desktop_store(store: ConfigStore) -> Result<ConfigStore, ControlServiceError> {
         #[cfg(target_os = "linux")]
         let store = if let Some(paths) =
             usque_platform::linux_paths::LinuxPaths::for_config(store.path())
         {
             store.with_cache_directory(paths.cache)
         } else {
-            store
+            store.with_scoped_data()?
         };
-        Self::open_with_vault(store, platform_vault())
+        #[cfg(not(target_os = "linux"))]
+        let store = {
+            #[cfg(windows)]
+            let standard = std::env::var_os("LOCALAPPDATA")
+                .map(|dir| PathBuf::from(dir).join("Usque/config.json"));
+            #[cfg(target_os = "macos")]
+            let standard = std::env::var_os("HOME").map(|dir| {
+                PathBuf::from(dir).join("Library/Application Support/Usque/config.json")
+            });
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let standard: Option<PathBuf> = None;
+            if standard.as_deref() == Some(store.path()) {
+                store
+            } else {
+                store.with_scoped_data()?
+            }
+        };
+        Ok(store)
     }
 
     pub fn open_with_vault(
@@ -597,14 +658,14 @@ impl ControlService {
     ) -> Result<Self, ControlServiceError> {
         let config = store.load_or_default()?;
         config
-            .validate()
+            .validate_for_read()
             .map_err(ControlServiceError::configuration)?;
         if !store.path().exists() {
             store.save(&config)?;
         }
         let cache_dir = store.cache_directory();
         let profile_dir = store
-            .path()
+            .auxiliary_config_path()
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
             .to_path_buf();
@@ -612,6 +673,10 @@ impl ControlService {
         let profile_dir = usque_platform::linux_paths::LinuxPaths::for_config(store.path())
             .map(|paths| paths.data)
             .unwrap_or(profile_dir);
+        legacy_auxiliary::import_referenced(&store, &config, &profile_dir)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let chain_key_id =
+            desktop_chain::directory_key_id(&profile_dir).map_err(StoreError::from)?;
         let chain_cipher: Option<Arc<dyn usque_core::chain_exit::store::ProfileCipher>> = {
             #[cfg(windows)]
             {
@@ -621,8 +686,9 @@ impl ControlService {
             }
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
-                Some(Arc::new(desktop_chain::DesktopProfileCipher::new(
+                Some(Arc::new(desktop_chain::DesktopProfileCipher::with_key(
                     Arc::clone(&vault),
+                    chain_key_id,
                 )))
             }
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -630,6 +696,14 @@ impl ControlService {
                 None
             }
         };
+        #[cfg(target_os = "macos")]
+        let legacy_directory = store.path().parent().filter(|p| *p != profile_dir);
+        #[cfg(target_os = "macos")]
+        let macos_proxy_context = macos_system_proxy::Context::new(
+            &profile_dir,
+            Arc::clone(chain_cipher.as_ref().expect("desktop cipher")),
+        )
+        .with_legacy_directory(legacy_directory);
         let retained = usque_core::scenarios::retained_vpn_gate_selections(&config);
         let _ = usque_core::vpngate::CatalogueStore::new(&cache_dir).recover_references(&retained);
         let (geo_progress_tx, _) = tokio::sync::broadcast::channel(16);
@@ -638,7 +712,10 @@ impl ControlService {
         let (settings_tx, _) = watch::channel(0);
         Ok(Self {
             inner: Arc::new(ControlServiceState {
-                maintenance: maintenance::Maintenance::new(store.path()),
+                tunnels: tunnel_host::Manager::default(),
+                #[cfg(test)]
+                uncertain_after_writes: Default::default(),
+                maintenance: maintenance::Maintenance::new(store.auxiliary_config_path()),
                 diagnostics: diagnostics::DiagnosticsManager::new(),
                 retained_connection_evidence: Arc::new(Mutex::new(None)),
                 diagnostics_lifecycle: Mutex::new(()),
@@ -685,10 +762,7 @@ impl ControlService {
                 #[cfg(target_os = "macos")]
                 macos_proxy_stop_pending: Default::default(),
                 #[cfg(target_os = "macos")]
-                macos_proxy_context: macos_system_proxy::Context::new(
-                    &profile_dir,
-                    Arc::clone(chain_cipher.as_ref().expect("desktop cipher")),
-                ),
+                macos_proxy_context,
                 #[cfg(target_os = "macos")]
                 macos_detaching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 disconnect_cleanup: Mutex::new(None),
@@ -699,14 +773,22 @@ impl ControlService {
                 gate_directory: usque_core::vpngate::DirectoryDownloader::new(
                     usque_core::vpngate::CatalogueStore::new(&cache_dir),
                 ),
+                clear_receipt: Mutex::default(),
+                geo_downloads: Default::default(),
                 gate_fetch_task: Mutex::new(None),
                 gate_status: watch::channel(Default::default()).0,
+                region_status: std::sync::Mutex::new(watch::channel(None).1),
                 gate_supervisor: Mutex::new(None),
                 gate_startup_cancel: Mutex::new(tokio_util::sync::CancellationToken::new()),
                 continuous_connection: Mutex::new(None),
                 proton_selection: Default::default(),
+                gate_history: Default::default(),
                 cache_dir,
                 profile_dir: profile_dir.clone(),
+                per_app_store: usque_core::PerAppProxyStore::in_directory(&profile_dir),
+                per_app_epoch: Mutex::new(Uuid::new_v4()),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                chain_key_id,
                 chain_cipher,
                 geo_progress_tx,
                 network_quality_tx,
@@ -767,14 +849,16 @@ impl ControlService {
     }
 
     #[cfg(target_os = "linux")]
+    fn linux_proxy_cipher(&self) -> Arc<dyn usque_core::chain_exit::store::ProfileCipher> {
+        // The proxy state journal is per user, independent of the CLI config.
+        Arc::new(desktop_chain::DesktopProfileCipher::new(Arc::clone(
+            &self.vault,
+        )))
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn recover_linux_user_state(&self) -> Result<(), ControlServiceError> {
-        let cipher = self
-            .chain_cipher
-            .clone()
-            .ok_or(ControlServiceError::FeatureUnavailable(
-                "secure proxy recovery storage is unavailable",
-            ))?;
-        linux_system_proxy::LinuxSystemProxyGuard::recover(cipher)
+        linux_system_proxy::LinuxSystemProxyGuard::recover(self.linux_proxy_cipher())
             .await
             .map_err(ControlServiceError::LinuxSystemProxy)
     }
@@ -898,12 +982,29 @@ impl ControlService {
             .send_replace(network_quality::disconnected_snapshot());
     }
 
+    /// Retire the old channel, including every sender the previous transport
+    /// may still hold while it is being stopped.
+    fn begin_region_observation(&self) -> usque_transport::RegionSink {
+        let (sink, receiver) = watch::channel(None);
+        *self.region_status.lock().unwrap_or_else(|e| e.into_inner()) = receiver;
+        sink
+    }
+
     pub(crate) fn snapshot_with_quality_to_proto(
         &self,
         snapshot: &ConnectionSnapshot,
     ) -> v1::ConnectionSnapshot {
         let mut proto = snapshot_to_proto(snapshot);
         proto.network_quality = self.network_quality_payload().map(Box::new);
+        if snapshot.phase != ConnectionPhase::Disconnected {
+            proto.region = self
+                .region_status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .borrow()
+                .as_ref()
+                .map(region_to_proto);
+        }
         let chain_status = self.gate_status.borrow();
         proto.vpn_gate = Some(vpngate::status_to_proto(&chain_status, None));
         proto.chain_exit = Some(v1::ChainExitStatus {
@@ -1022,6 +1123,7 @@ impl ControlService {
             profile_id: applied.id,
             profile: applied.clone(),
             session_generation: self.next_session_generation(),
+            startup_exit: None,
             frontends,
             connected_at: Instant::now(),
             last_sample_at: Instant::now(),
@@ -1071,21 +1173,38 @@ impl ControlService {
 
     /// Stops forwarding immediately, then waits for privileged platform state
     /// to be restored before the Engine process is allowed to exit.
+    async fn signal_stop(&self) {
+        self.gate_startup_cancel.lock().await.cancel();
+        // Cancel startup before waiting for publication. A status reader may
+        // briefly hold this lock. Do not skip the signal and then wait on
+        // unrelated provider work or the mutation lock.
+        self.disable_continuous().await;
+        if let Some(active) = self.data_plane.lock().await.as_mut() {
+            active.runtime.cancel_immediately();
+        }
+    }
+
+    async fn clear_session_selection(&self) {
+        *self.session_congestion_control.lock().await = None;
+        *self.session_profile.lock().await = None;
+    }
+
     pub async fn shutdown(&self) -> Result<(), ControlServiceError> {
+        self.signal_stop().await;
+        self.tunnels.shutdown().await;
         #[cfg(target_os = "macos")]
         self.macos_detaching.store(false, Ordering::Release);
-        self.gate_startup_cancel.lock().await.cancel();
         self.retire_continuous_startup().await;
-        self.cancel_warp_jobs().await?;
+        let jobs = self.cancel_warp_jobs().await;
         self.cancel_gate_refresh().await;
-        let _provider_lease = usque_core::proton_vpn::lifecycle_lease(&self.profile_dir)
-            .map_err(ControlServiceError::configuration)?;
+        let provider = usque_core::proton_vpn::lifecycle_lease(&self.profile_dir)
+            .map_err(ControlServiceError::configuration);
         self.settings_intent.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
         self.clear_windows_connection_intent().await;
         let _mutation = self.mutation_lock.lock().await;
         #[cfg(target_os = "macos")]
-        self.stop_reserved_macos().await?;
+        let reserved = self.stop_reserved_macos().await;
         let retry_cleanup = self.data_plane.lock().await.is_none();
         let disconnect = self.disconnect_locked().await;
         if retry_cleanup {
@@ -1099,9 +1218,11 @@ impl ControlService {
             .await
             .map_err(map_windows_vpn_error);
         let result = disconnect.and(cleanup);
+        #[cfg(target_os = "macos")]
+        let result = result.and(reserved);
         #[cfg(windows)]
         let result = result.and(release);
-        result
+        result.and(jobs).and(provider.map(drop))
     }
 
     /// Retries secure-record deletion left pending by a previous crash or
@@ -1120,6 +1241,9 @@ impl ControlService {
     pub async fn handle(&self, request: ControlRequest) -> ControlResponse {
         let request_id = request.request_id;
         let result = match request.payload {
+            Some(control_request::Payload::ClearAllData(clear)) => {
+                Box::pin(self.handle_clear(clear)).await
+            }
             // Keep the growing protocol dispatch future off the caller's stack.
             Some(payload) => Box::pin(self.handle_payload(payload)).await,
             None => Err(ControlServiceError::InvalidRequest(
@@ -1139,6 +1263,57 @@ impl ControlService {
                 payload: None,
             },
         }
+    }
+
+    async fn handle_clear(
+        &self,
+        clear: v1::ClearAllDataRequest,
+    ) -> Result<control_response::Payload, ControlServiceError> {
+        let invalid = || ControlServiceError::InvalidRequest("CLEAR_NOT_CONFIRMED".into());
+        let id = if clear.operation_id.is_empty() && !clear.query_only {
+            None // allow older clients
+        } else {
+            Some(
+                Uuid::parse_str(&clear.operation_id)
+                    .ok()
+                    .filter(|id| !id.is_nil())
+                    .ok_or_else(invalid)?,
+            )
+        };
+        if clear.query_only {
+            if clear.confirmed || self.clear_receipt.lock().await.latest != id {
+                return Err(invalid());
+            }
+            return Ok(control_response::Payload::Empty(v1::Empty {}));
+        }
+        if !clear.confirmed {
+            return Err(ControlServiceError::ConfirmationRequired);
+        }
+        let mut receipt = self.clear_receipt.try_lock().map_err(|_| invalid())?;
+        if let Some(id) = id {
+            if receipt.latest == Some(id) {
+                return Ok(control_response::Payload::Empty(v1::Empty {}));
+            }
+            if receipt.completed.contains(&id) {
+                return Err(invalid());
+            }
+            if receipt.completed.len() >= ResetReceipts::MAX_COMPLETED {
+                return Err(ControlServiceError::InvalidRequest(
+                    "clear receipt capacity reached; restart the Engine".into(),
+                ));
+            }
+        }
+        // A newer clear can fail after partial work. Its predecessor must
+        // never be used as an acknowledgement for the resulting state.
+        receipt.latest = None;
+        let response = self
+            .handle_payload(control_request::Payload::ClearAllData(clear))
+            .await?;
+        if let Some(id) = id {
+            receipt.completed.insert(id);
+        }
+        receipt.latest = id;
+        Ok(response)
     }
 
     async fn handle_payload(
@@ -1186,7 +1361,10 @@ impl ControlService {
                 #[cfg(target_os = "macos")]
                 let snapshot = self.disconnect_confirmed().await?;
                 #[cfg(not(target_os = "macos"))]
-                let snapshot = self.disconnect().await?;
+                let snapshot = {
+                    self.disconnect().await?;
+                    self.status_snapshot().await
+                };
                 Ok(control_response::Payload::Status(Box::new(
                     self.snapshot_with_quality_to_proto(&snapshot),
                 )))
@@ -1246,11 +1424,36 @@ impl ControlService {
             control_request::Payload::Scenario(request) => Ok(control_response::Payload::Scenario(
                 Box::pin(self.scenario_command(request)).await?,
             )),
+            control_request::Payload::TunnelHost(request) => Ok(
+                control_response::Payload::TunnelHost(Box::pin(self.tunnel_command(request)).await),
+            ),
             control_request::Payload::EndpointSubscription(request) => {
                 Ok(control_response::Payload::EndpointSubscription(
                     Box::pin(self.endpoint_subscription_command(request)).await?,
                 ))
             }
+            // Paths from the pre-release protocol cannot authorize any traffic.
+            control_request::Payload::GetPerAppProxy(_)
+            | control_request::Payload::SetPerAppProxy(_) => {
+                Err(ControlServiceError::PerAppUpgradeRequired)
+            }
+            control_request::Payload::GetPerAppDraft(_) => Ok(
+                control_response::Payload::PerAppDraft(self.get_per_app_draft().await?),
+            ),
+            control_request::Payload::SavePerAppDraft(request) => Ok(
+                control_response::Payload::PerAppDraft(self.save_per_app_draft(request).await?),
+            ),
+            control_request::Payload::GetPerAppRuntime(_) => Ok(
+                control_response::Payload::PerAppRuntime(self.per_app_runtime().await),
+            ),
+            control_request::Payload::SetPerAppRuntime(request) => {
+                Ok(control_response::Payload::PerAppRuntime(
+                    Box::pin(self.set_per_app_runtime(request)).await?,
+                ))
+            }
+            control_request::Payload::ListInstalledApps(request) => Ok(
+                control_response::Payload::InstalledApps(self.list_installed_apps(request).await?),
+            ),
             control_request::Payload::ProtonVpn(request) => {
                 Ok(control_response::Payload::ProtonVpn(
                     Box::pin(self.proton_vpn_command(request)).await?,
@@ -1619,10 +1822,12 @@ impl ControlService {
                 control_response::Payload::GeoRulesList(self.list_geo_rules_locked()?),
             ),
             control_request::Payload::DownloadGeoRules(request) => {
+                let _download = self.geo_downloads.read().await;
                 let results = self.download_geo_rules(&request.country_code).await?;
                 Ok(control_response::Payload::GeoRulesUpdate(results))
             }
             control_request::Payload::UpdateAdsRules(_) => {
+                let _download = self.geo_downloads.read().await;
                 let results = usque_core::geo_rules::update_ads_rules(&self.geo_downloader()?)
                     .await
                     .map_err(ControlServiceError::geo_rules)?;
@@ -1631,6 +1836,7 @@ impl ControlService {
                 ))
             }
             control_request::Payload::UpdateAllGeoRules(_) => {
+                let _download = self.geo_downloads.read().await;
                 let results = self.update_all_geo_rules().await?;
                 Ok(control_response::Payload::GeoRulesUpdate(results))
             }
@@ -1648,18 +1854,57 @@ impl ControlService {
         let mut data_plane = self.data_plane.lock().await;
         let mut state = self.state.lock().await;
         if let Some(active) = data_plane.as_mut() {
-            let gate = active.runtime.gate_status();
+            let mut gate = active.runtime.gate_status();
+            // The gate supervisor replaces this node; the chain has not failed.
+            let switching_node = active.lost_country_node();
+            if switching_node {
+                gate.stage = usque_core::vpngate::GateStage::Reconnecting;
+                gate.failure = None;
+                gate.failure_source = None;
+                gate.network = None;
+            }
+            #[cfg(windows)]
+            if active.runtime.agent_disconnected()
+                && state.snapshot().kill_switch_state == KillSwitchState::Active
+            {
+                // The configured preference is not evidence of live WFP
+                // protection after losing the Agent. A committed successor
+                // will republish the verified state.
+                state.update_safety_state(KillSwitchState::Error, LockdownState::NotSupported);
+            }
             state.update_endpoint_source(usque_core::EndpointSource::for_profile(
                 &active.profile,
                 active.runtime.health().path().endpoint_family,
             ));
-            self.gate_status.send_replace(gate.clone());
+            // Protection can outlive the failed session, including when a
+            // replacement failed before installing the new runtime.
+            if !active.runtime.failure_retained() {
+                self.gate_status.send_replace(gate.clone());
+            }
             state.update_data_plane(active.profile.data_plane, active.runtime.l4_snapshot());
+            // The health of a retired carrier cannot override the current
+            // recovery result or turn a failed guarded handoff into a retry.
             if !platform_recovery_pending
+                && !(cfg!(target_os = "macos") && active.runtime.failure_retained())
                 && active.session_generation
                     != self.superseded_session_generation.load(Ordering::Acquire)
             {
-                match active.runtime.health() {
+                let health = match active.runtime.health() {
+                    RuntimeHealth::Failed {
+                        last_path,
+                        reconnect_count,
+                        message,
+                        failure,
+                    } if switching_node => RuntimeHealth::Reconnecting {
+                        last_path,
+                        attempt: 1,
+                        reconnect_count,
+                        reason: message,
+                        failure,
+                    },
+                    health => health,
+                };
+                match health {
                     RuntimeHealth::Connected { path, .. }
                         if matches!(
                             state.snapshot().phase,
@@ -1674,6 +1919,7 @@ impl ControlService {
                                 != ConnectionPhase::connected_tunnel(
                                     path.ipv4_available,
                                     path.ipv6_available,
+                                    active.profile.uses_ipv4_only_warp_exit(),
                                     Some(&gate),
                                 )) =>
                     {
@@ -1686,8 +1932,8 @@ impl ControlService {
                         if let Err(error) = state.mark_connected_with_gate(
                             path.transport,
                             path.endpoint_family,
-                            path.ipv4_available,
-                            path.ipv6_available,
+                            (path.ipv4_available, path.ipv6_available),
+                            active.profile.uses_ipv4_only_warp_exit(),
                             Some(&gate),
                         ) {
                             state.mark_error(ConnectionError {
@@ -1720,6 +1966,17 @@ impl ControlService {
                     _ => {}
                 }
             }
+            if let Some((generation, exit)) = active.startup_exit.take()
+                && generation == active.session_generation
+                && generation != self.superseded_session_generation.load(Ordering::Acquire)
+                && matches!(
+                    state.snapshot().phase,
+                    ConnectionPhase::Connected | ConnectionPhase::Degraded
+                )
+            {
+                state.set_exit_info(*exit);
+            }
+            state.update_region_helper_country(active.runtime.region_helper_country());
             state.update_reconnect_count(active.runtime.health().reconnect_count());
             state.update_frontends(active.runtime.frontend_statuses(active.frontends));
             let ads_revision = active.runtime.ads_revision();
@@ -1747,6 +2004,9 @@ impl ControlService {
                     fallback_tcp_sockets = performance.fallback_tcp_sockets,
                     total_tcp_buffer_bytes = performance.total_tcp_buffer_bytes,
                     rejected_tcp_sockets = performance.rejected_tcp_sockets,
+                    pending_tcp_closes = performance.pending_tcp_closes,
+                    http_frontend_permits = performance.http_frontend_permits,
+                    http_connect_relays = performance.http_connect_relays,
                     http_pool_hits = performance.http_pool_hits,
                     http_pool_misses = performance.http_pool_misses,
                     http_stale_retries = performance.http_stale_retries,
@@ -1782,15 +2042,22 @@ impl ControlService {
                 });
             }
         }
-        #[allow(unused_mut)]
         let mut snapshot = state.snapshot().clone();
+        if snapshot.phase == ConnectionPhase::Disconnected
+            && self
+                .disconnect_owners
+                .try_lock()
+                .map_or(true, |owners| !owners.is_empty())
+        {
+            snapshot.phase = ConnectionPhase::Disconnecting;
+        }
         #[cfg(target_os = "linux")]
         if data_plane.is_none() {
             self.project_linux_recovery(&mut snapshot).await;
         } else if let Some(active) = data_plane.as_ref()
             && let ActiveRuntime::Vpn(runtime) = &active.runtime
         {
-            self.project_linux_active_recovery(runtime.operation_id(), &mut snapshot)
+            self.project_linux_active_recovery(runtime, &mut snapshot)
                 .await;
         }
         #[cfg(target_os = "macos")]
@@ -2056,12 +2323,11 @@ impl ControlService {
     }
 
     fn list_geo_rules_locked(&self) -> Result<v1::GeoRulesList, ControlServiceError> {
-        let (entries, last_successful_update_unix_milliseconds) =
-            list_geo_rules(&self.cache_dir).map_err(ControlServiceError::geo_rules)?;
-        let (has_global_geosite, global_geosite_updated_unix_milliseconds) =
-            usque_core::global_geosite_status(&self.cache_dir);
+        let status = usque_core::geo_rules::geo_rules_status(&self.cache_dir)
+            .map_err(ControlServiceError::geo_rules)?;
         Ok(v1::GeoRulesList {
-            entries: entries
+            entries: status
+                .entries
                 .into_iter()
                 .map(|entry| v1::GeoRulesEntry {
                     country_code: entry.country_code,
@@ -2070,13 +2336,13 @@ impl ControlService {
                     last_updated_unix_milliseconds: entry.last_updated_unix_milliseconds,
                 })
                 .collect(),
-            last_successful_update_unix_milliseconds,
-            has_global_geosite,
-            global_geosite_updated_unix_milliseconds,
-            has_ads: usque_geo::AdsRules::load(&self.cache_dir).is_ok(),
-            ads_revision: usque_geo::AdsRules::load(&self.cache_dir)
-                .map(|ads| ads.revision().to_owned())
-                .unwrap_or_default(),
+            last_successful_update_unix_milliseconds: status
+                .last_successful_update_unix_milliseconds,
+            has_global_geosite: status.has_global_geosite,
+            global_geosite_updated_unix_milliseconds: status
+                .global_geosite_updated_unix_milliseconds,
+            has_ads: status.has_ads,
+            ads_revision: status.ads_revision,
         })
     }
 
@@ -2520,7 +2786,7 @@ impl ControlService {
                 || active.runtime.failure_retained()
                 || matches!(active.runtime.health(), RuntimeHealth::Failed { .. })
         }) {
-            self.reset_proton_selection();
+            self.reset_exit_affinity();
         }
         #[cfg(target_os = "macos")]
         if let Some(snapshot) = self
@@ -2706,14 +2972,19 @@ impl ControlService {
                 return Err(error);
             }
         };
+        profile.apply_region_transport();
         #[cfg(target_os = "macos")]
         let macos_dial_request = startup_wake
             .filter(|_| profile.frontends.tunnel)
             .map(|wake| (wake, profile.clone()));
+        #[cfg(target_os = "macos")]
+        let rebuilding = self.state.lock().await.snapshot().phase == ConnectionPhase::Reconnecting
+            || (startup_wake.is_some() && !restart_exhausted_recovery);
         self.attach_proxy_auth(&mut profile).await?;
 
         let continuous = self.continuous_requested(profile_id).await;
         self.gate_status.send_replace(Default::default());
+        let region = self.begin_region_observation();
         {
             let mut session = self.session_congestion_control.lock().await;
             let algorithm = match *session {
@@ -2736,6 +3007,9 @@ impl ControlService {
                 "encrypted direct DNS is unavailable in this build",
             ));
         }
+        profile
+            .validate_private_session()
+            .map_err(ControlServiceError::configuration)?;
         if !usque_transport::ENCRYPTED_DIRECT_DNS_ENABLED && profile.warp_dns.is_encrypted() {
             return Err(ControlServiceError::FeatureUnavailable(
                 "encrypted WARP DNS is unavailable in this build",
@@ -2870,6 +3144,7 @@ impl ControlService {
         let ads_rule_revision = geo_policy.ads_revision().unwrap_or_default().to_owned();
         let ads_unavailable = profile.routing.ads_enabled && geo_policy.ads_revision().is_none();
         let selected_gate = self.prepare_gate_selection(&profile)?;
+        let identity = self.bind_region_identity(identity, &profile)?;
         if !profile.geo_direct_countries.is_empty() && !geo_policy.is_enabled() {
             let error = ControlServiceError::GeoRules(
                 "the configured GeoIP/GeoSite cache is missing or invalid".to_owned(),
@@ -2929,6 +3204,16 @@ impl ControlService {
         drop(startup_lock);
         #[cfg(target_os = "linux")]
         let startup_attempt = linux_runtime::StartupAttempt::default();
+        #[cfg(target_os = "linux")]
+        let _startup_owner = if profile.frontends.tunnel {
+            Some(self.linux_platform.lock().await.track_unpublished([
+                Some(startup_attempt.operation),
+                None,
+                None,
+            ]))
+        } else {
+            None
+        };
         let runtime = if let Some(runtime) = test_runtime {
             runtime
         } else if profile.frontends.tunnel {
@@ -2941,10 +3226,12 @@ impl ControlService {
                     Arc::new(geo_policy.clone()),
                     usque_transport::VpnGateStart {
                         continuous,
+                        recovering: false,
                         selected: selected_gate,
                         status: Some(self.gate_status.clone()),
                         cancellation: startup_cancel.clone(),
                         deadline: Some(connection_deadline),
+                        region: Some(region),
                     },
                     &self.windows_device,
                 ))
@@ -2977,29 +3264,33 @@ impl ControlService {
             }
             #[cfg(target_os = "linux")]
             {
-                let cipher =
-                    self.chain_cipher
-                        .clone()
-                        .ok_or(ControlServiceError::FeatureUnavailable(
-                            "secure Linux recovery storage is unavailable",
-                        ))?;
-                match Box::pin(linux_runtime::LinuxVpnRuntime::start(
+                let cipher = self.linux_proxy_cipher();
+                let result = Box::pin(linux_runtime::LinuxVpnRuntime::start(
                     &profile,
                     identity,
                     Arc::clone(&pin_refresher),
                     Arc::new(geo_policy.clone()),
                     usque_transport::VpnGateStart {
                         continuous,
+                        recovering: false,
                         selected: selected_gate,
                         status: Some(self.gate_status.clone()),
                         cancellation: startup_cancel.clone(),
                         deadline: Some(connection_deadline),
+                        region: Some(region),
                     },
                     cipher,
                     startup_attempt.clone(),
                 ))
-                .await
-                {
+                .await;
+                if result.is_err() && startup_attempt.cleanup.completed() {
+                    self.linux_platform.lock().await.retire([
+                        Some(startup_attempt.operation),
+                        None,
+                        None,
+                    ]);
+                }
+                match result {
                     Ok(runtime) => ActiveRuntime::Vpn(Box::new(runtime)),
                     Err(_) if startup_cancel.is_cancelled() => {
                         let result = self.disconnect_locked().await;
@@ -3041,12 +3332,16 @@ impl ControlService {
                         Arc::clone(&pin_refresher),
                         Arc::new(geo_policy.clone()),
                         macos_agent_runtime::Startup {
+                            rebuilding,
+                            lost_fence: None,
                             gate: usque_transport::VpnGateStart {
                                 continuous,
+                                recovering: false,
                                 selected: selected_gate,
                                 status: Some(self.gate_status.clone()),
                                 cancellation: startup_cancel.clone(),
                                 deadline: Some(connection_deadline),
+                                region: Some(region),
                             },
                             telemetry: telemetry.clone(),
                         },
@@ -3086,7 +3381,7 @@ impl ControlService {
                         },
                         &profile,
                         &identity,
-                        selected_gate,
+                        macos_runtime::provider_node(selected_gate)?,
                         &startup_cancel,
                     )
                     .await
@@ -3117,10 +3412,12 @@ impl ControlService {
                 Arc::new(geo_policy),
                 usque_transport::VpnGateStart {
                     continuous,
+                    recovering: false,
                     selected: selected_gate,
                     status: Some(self.gate_status.clone()),
                     cancellation: startup_cancel.clone(),
                     deadline: Some(connection_deadline),
+                    region: Some(region),
                 },
             ))
             .await
@@ -3186,15 +3483,11 @@ impl ControlService {
                             .iter()
                             .copied()
                             .find(|address| address.ip().is_loopback());
-                        let (Some(listener), Some(cipher)) = (listener, self.chain_cipher.clone())
-                        else {
+                        let Some(listener) = listener else {
                             runtime.shutdown().await;
-                            let error =
-                                ControlServiceError::LinuxSystemProxy(if listener.is_none() {
-                                    linux_system_proxy::Error::InvalidListener
-                                } else {
-                                    linux_system_proxy::Error::Unavailable
-                                });
+                            let error = ControlServiceError::LinuxSystemProxy(
+                                linux_system_proxy::Error::InvalidListener,
+                            );
                             if !startup_cancel.is_cancelled() {
                                 self.mark_connection_error(&error).await;
                             }
@@ -3202,8 +3495,11 @@ impl ControlService {
                         };
                         Some(
                             self.finish_linux_system_proxy_start(
-                                linux_system_proxy::LinuxSystemProxyGuard::start(listener, cipher)
-                                    .await,
+                                linux_system_proxy::LinuxSystemProxyGuard::start(
+                                    listener,
+                                    self.linux_proxy_cipher(),
+                                )
+                                .await,
                                 runtime.shutdown(),
                             )
                             .await?,
@@ -3247,6 +3543,9 @@ impl ControlService {
                         // activation fails after preferences were applied.
                         // The queued shutdown retains a failed proxy guard
                         // instead of discarding its rollback result.
+                        if profile.chain_enabled() && !startup_cancel.is_cancelled() {
+                            self.gate_status.send_replace(runtime.gate_status());
+                        }
                         #[cfg(target_os = "macos")]
                         self.queue_runtime_shutdown(
                             ActiveRuntime::Proxy(Box::new(ActiveProxyRuntime {
@@ -3304,8 +3603,6 @@ impl ControlService {
         }
         let runtime = self.accept_gate_runtime(runtime, &profile).await?;
         let path = runtime.path();
-        let listener_auth = profile.proxy.listener_credentials().ok().flatten();
-        let exit_probe = exit_probe_for_session(&profile, &runtime, listener_auth.as_ref());
         let snapshot = {
             let mut state = self.state.lock().await;
             state.update_data_plane(profile.data_plane, runtime.l4_snapshot());
@@ -3330,12 +3627,13 @@ impl ControlService {
                     state.mark_connected_with_gate(
                         path.transport,
                         path.endpoint_family,
-                        path.ipv4_available,
-                        path.ipv6_available,
+                        (path.ipv4_available, path.ipv6_available),
+                        profile.uses_ipv4_only_warp_exit(),
                         Some(&runtime.gate_status()),
                     )?;
                 }
             }
+            state.update_region_helper_country(runtime.region_helper_country());
             state.update_ads_revision(ads_rule_revision);
             let mut warnings = Vec::new();
             if ads_unavailable {
@@ -3407,6 +3705,7 @@ impl ControlService {
             profile_id,
             profile: profile.clone(),
             session_generation,
+            startup_exit: None,
             frontends: profile.frontends,
             connected_at: Instant::now(),
             last_sample_at: Instant::now(),
@@ -3416,49 +3715,41 @@ impl ControlService {
             runtime,
         });
         self.install_network_quality_source(quality_source).await;
-        // Location is diagnostic: report Connected immediately and fill ip.sb
+        // Location is diagnostic: report Connected immediately and fill it in
         // later, matching the Android runtime. Probe failure must not delay or
         // tear down a healthy session.
         if profile.chain_enabled() {
             self.spawn_gate_exit_probe(profile_id, session_generation)
                 .await;
         } else {
-            self.spawn_exit_probe(exit_probe, profile_id, session_generation)
-                .await;
+            self.spawn_exit_probe(profile_id, session_generation).await;
         }
         self.publish_settings_runtime(Some(profile), Some(session_generation))
             .await;
         Ok(snapshot)
     }
 
-    async fn spawn_exit_probe(
-        &self,
-        probe: Option<IpSbProbe>,
-        profile_id: Uuid,
-        session_generation: u64,
-    ) {
+    /// The lookup stays inside the session's own network. A local listener or
+    /// the system stack could apply a DIRECT rule and report another exit.
+    async fn spawn_exit_probe(&self, profile_id: Uuid, session_generation: u64) {
         self.abort_exit_probe().await;
-        let Some(probe) = probe else {
-            return;
-        };
         let state = Arc::clone(&self.state);
         let data_plane = Arc::clone(&self.data_plane);
-        let readiness = data_plane
+        let network = data_plane
             .lock()
             .await
             .as_ref()
             .and_then(|active| active.runtime.internal_networks())
             .map(|(network, _)| network);
+        let Some(network) = network else {
+            return;
+        };
         *self.exit_probe_task.lock().await = Some(tokio::spawn(async move {
-            if let Some(network) = readiness
-                && network.wait_until_ready().await.is_err()
-            {
-                return;
-            }
-            let Ok(exit) = probe.probe().await else {
-                return;
-            };
-            apply_exit_info(&state, &data_plane, profile_id, session_generation, exit).await;
+            network
+                .follow_exit(|exit| {
+                    apply_exit_info(&state, &data_plane, profile_id, session_generation, exit)
+                })
+                .await;
         }));
     }
 
@@ -3488,13 +3779,11 @@ impl ControlService {
         self.macos_detaching.store(false, Ordering::Release);
         // The startup owner must finish/retain its platform guard before the
         // serialized teardown runs. Signal it without waiting for that lock.
-        self.gate_startup_cancel.lock().await.cancel();
-        self.disable_continuous().await;
-        if confirm_cleanup {
-            // Startup can temporarily release mutation_lock while it owns
-            // unpublished proxy preferences. Join that owner before taking
-            // the lock, so Quit cannot acknowledge an empty data_plane while
-            // an earlier start is still able to finish applying preferences.
+        self.signal_stop().await;
+        if confirm_cleanup || cfg!(target_os = "linux") {
+            // An unpublished startup may own a Linux Agent transaction or
+            // proxy preferences while mutation_lock is released. Let it
+            // finish rollback or transfer ownership before checking for orphans.
             self.retire_continuous_startup().await;
         }
         self.settings_intent.fetch_add(1, Ordering::SeqCst);
@@ -3504,15 +3793,14 @@ impl ControlService {
         // A scene worker holds both lifecycle and provider ownership until its
         // cancelled runtime has finished; acquiring the provider lease in RPC
         // dispatch would reject this safety operation before cancellation.
-        self.cancel_warp_jobs().await?;
+        let jobs = self.cancel_warp_jobs().await;
         self.cancel_gate_refresh().await;
         let _mutation = self.mutation_lock.lock().await;
-        let _provider = usque_core::proton_vpn::lifecycle_lease(&self.profile_dir)
-            .map_err(ControlServiceError::configuration)?;
+        let provider = usque_core::proton_vpn::lifecycle_lease(&self.profile_dir)
+            .map_err(ControlServiceError::configuration);
         #[cfg(target_os = "macos")]
-        self.stop_reserved_macos().await?;
-        *self.session_congestion_control.lock().await = None;
-        *self.session_profile.lock().await = None;
+        let reserved = self.stop_reserved_macos().await;
+        self.clear_session_selection().await;
         let retry_cleanup = self.data_plane.lock().await.is_none();
         self.disconnect_locked().await?;
         let retried_cleanup = if retry_cleanup {
@@ -3565,6 +3853,11 @@ impl ControlService {
         if retry_cleanup && self.disconnect_owners.lock().await.is_empty() {
             self.recover_linux_orphan_on_disconnect().await?;
         }
+        // Auxiliary failures must never prevent the actual stop.
+        #[cfg(target_os = "macos")]
+        reserved?;
+        jobs?;
+        drop(provider?);
         Ok(self.state.lock().await.snapshot().clone())
     }
 
@@ -3592,6 +3885,7 @@ impl ControlService {
         keep_reconnecting: bool,
     ) -> Result<ConnectionSnapshot, ControlServiceError> {
         self.gate_status.send_replace(Default::default());
+        drop(self.begin_region_observation());
         self.abort_exit_probe().await;
         self.clear_network_quality_source().await;
         let mut data_plane = self.data_plane.lock().await;
@@ -3676,7 +3970,7 @@ impl ControlService {
         if startup_cancel.is_cancelled() {
             return Ok(self.state.lock().await.snapshot().clone());
         }
-        self.reset_proton_selection();
+        self.reset_exit_affinity();
         let connected_profile = self
             .data_plane
             .lock()
@@ -3881,16 +4175,37 @@ impl ControlService {
         if !confirmed {
             return Err(ControlServiceError::ConfirmationRequired);
         }
+        // Never queue a destructive operation behind a long-running transfer.
+        let _downloads = self
+            .geo_downloads
+            .try_write()
+            .map_err(|_| ControlServiceError::InvalidRequest("GEO_DOWNLOAD_BUSY".into()))?;
+        let tunnels = self.prepare_tunnel_clear().await?;
+        let pending = clear_data::PendingClear::load(&self.profile_dir)?;
+        self.cancel_gate_refresh().await;
         #[cfg(target_os = "macos")]
         self.retry_macos_proxy_recovery().await?;
         self.gate_startup_cancel.lock().await.cancel();
         self.retire_continuous_startup().await;
-        self.update_config(|config| {
-            config.initial_identity_operation = None;
-            Ok(())
-        })
-        .await?;
-        let _identity_lease = self.identity_execution_lease().await?;
+        // Fence only an in-flight registration. Keep completed operations
+        // and their recovery evidence intact if stopping later fails.
+        let _identity_lease = match self.store.initial_identity_lease(false)? {
+            Some(lease) => lease,
+            None => {
+                self.update_config(|config| {
+                    if let Some(operation) = &mut config.initial_identity_operation
+                        && operation.phase == usque_core::InitialIdentityPhase::Pending
+                    {
+                        operation.phase = usque_core::InitialIdentityPhase::Interrupted;
+                        operation.error_code = Some("INITIAL_IDENTITY_INTERRUPTED".into());
+                    }
+                    Ok(())
+                })
+                .await?;
+                self.identity_execution_lease().await?
+            }
+        };
+        self.tunnels.stop(None).await;
         let _diagnostics_lifecycle = self.diagnostics_lifecycle.lock().await;
         // Cancel a disconnected Deep probe before waiting for its mutation
         // lease, and exclude new captures through the entire reset.
@@ -3900,6 +4215,7 @@ impl ControlService {
         self.clear_windows_connection_intent().await;
         let _submission = self.settings_submission.lock().await;
         let _mutation = self.mutation_lock.lock().await;
+        self.clear_session_selection().await;
         self.disconnect_locked().await?;
         self.await_disconnect_cleanup().await?;
         #[cfg(target_os = "macos")]
@@ -3907,37 +4223,32 @@ impl ControlService {
         #[cfg(all(target_os = "linux", not(test)))]
         self.recover_linux_user_state().await?;
         *self.retained_connection_evidence.lock().await = None;
-        let config = self.config.read().await;
-        let profile_ids = config
-            .profiles
-            .iter()
-            .map(|profile| profile.id)
-            .chain(config.pending_identity_deletions.iter().copied())
-            .chain(config.pending_identity_local_deletions.iter().copied())
-            .chain(
-                config
-                    .pending_identity_replacements
-                    .values()
-                    .filter_map(|replacement| replacement.backup_identity_id),
-            )
-            .collect::<std::collections::HashSet<_>>();
-        drop(config);
-        for profile_id in profile_ids {
+        self.retire_tunnel_drafts(&tunnels).await?;
+        let root = self.profile_dir.clone();
+        let pending = self
+            .update_config(move |latest| {
+                let pending = pending.stage(&root, latest)?;
+                *latest = AppConfig::default();
+                Ok(pending)
+            })
+            .await?;
+        for &profile_id in &pending.profiles {
             self.vault.delete_identity(profile_id).await?;
         }
         self.vault
             .delete(SHARED_NETWORK_SECRET_ID, SecretRecord::ProxyPassword)
             .await?;
-        self.update_config(|latest| {
-            *latest = AppConfig::default();
-            Ok(())
-        })
-        .await?;
         usque_core::chain_exit::store::clear_library(&self.profile_dir)
             .map_err(ControlServiceError::configuration)?;
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.clear_downloads_and_backup())
+            .await
+            .map_err(|error| ControlServiceError::PersistenceWorker(error.to_string()))??;
+        self.gate_directory.reset_after_clear().await;
+        self.clear_per_app_draft().await?;
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         self.vault
-            .delete(desktop_chain::KEY_ID, SecretRecord::ChainEncryptionKey)
+            .delete(self.chain_key_id, SecretRecord::ChainEncryptionKey)
             .await?;
         if let Some(cipher) = &self.chain_cipher {
             cipher.reset_session_key();
@@ -3946,6 +4257,8 @@ impl ControlService {
         self.endpoint_subscriptions
             .cancel_active_tasks_and_clear()
             .await?;
+        self.finish_tunnel_clear(&tunnels).await?;
+        pending.finish(&self.profile_dir)?;
         *self.settings.lock().await = Default::default();
         self.settings_tx.send_replace(0);
         Ok(())
@@ -4198,7 +4511,12 @@ impl ControlService {
             windows_agent::log_recovery_error(error);
         }
         #[cfg(target_os = "linux")]
-        if let ControlServiceError::LinuxPlatform { detail, retryable } = error {
+        if let ControlServiceError::LinuxPlatform {
+            detail,
+            retryable,
+            service_hint,
+        } = error
+        {
             let mut failure = usque_core::TransportFailure::new(
                 usque_core::TransportFailureCode::LinuxPlatformFailed,
                 usque_core::TransportStage::TunnelStartup,
@@ -4206,6 +4524,9 @@ impl ControlService {
             failure.retryable = *retryable;
             if let Some(detail) = detail {
                 failure.stage = crate::connection_evidence::linux_failure_stage(detail.stage);
+            }
+            if let Some(hint) = service_hint {
+                failure = failure.with_sanitized_detail(*hint);
             }
             state.mark_failure(failure, "Linux platform setup failed");
         } else if let ControlServiceError::Transport(transport) = error {
@@ -4278,7 +4599,8 @@ impl ControlService {
             // profile whose identity is missing or unreadable.
             self.ensure_identity_importable(profile_id).await?;
         }
-        let options = registration_options(request.device_name, request.locale);
+        let mut options = registration_options(request.device_name, request.locale);
+        options.use_p384 = request.use_p384;
         // Built only by the registration arms: an import contacts no
         // registration endpoint, and its credential check degrades to
         // "unverified" on its own when no client can be built.
@@ -4499,19 +4821,25 @@ impl ControlService {
             .persist_with_imported_scene(committed, profile_id, effects.consumer_endpoint)
             .await
         {
-            let _ = self.vault.delete_identity(profile_id).await;
-            self.abort_pending_identity_creation(profile_id).await;
+            if !error.commit_uncertain() {
+                self.abort_pending_identity_creation(profile_id).await;
+            }
             return Err(Self::after_zero_trust_registration(error, is_zero_trust));
         }
         Ok(())
     }
 
     async fn abort_pending_identity_creation(&self, profile_id: Uuid) {
-        let _ = self.vault.delete_identity(profile_id).await;
-        let mut next = self.config.read().await.clone();
-        next.pending_identity_creations
-            .retain(|pending| *pending != profile_id);
-        let _ = self.persist(next).await;
+        if self.vault.delete_identity(profile_id).await.is_err() {
+            return; // Keep the durable ID for the next reaper or full reset.
+        }
+        let _ = self
+            .update_config(move |next| {
+                next.pending_identity_creations
+                    .retain(|pending| *pending != profile_id);
+                Ok(())
+            })
+            .await;
     }
 
     async fn profile_catalog(&self) -> v1::ProfileList {
@@ -4524,14 +4852,21 @@ impl ControlService {
     async fn read_profile_catalog(&self) -> v1::ProfileList {
         let config = self.config.read().await.clone();
         let mut catalog = profile_list_to_proto(&config);
-        let cleanup_pending = !config.pending_identity_deletions.is_empty()
+        let cleanup_pending = !config.pending_identity_creations.is_empty()
+            || !config.pending_identity_deletions.is_empty()
             || !config.pending_identity_local_deletions.is_empty()
             || !config.pending_identity_replacements.is_empty();
+        // Accounts can share one Secret Service collection. After a cancelled
+        // unlock, wait for a new request before reading any more of its items.
+        let mut keyring_unavailable = false;
         for account in &config.profiles {
             let binding = config.identity_bindings.get(&account.id).cloned();
-            let metadata = self
-                .load_identity_metadata_for_profile(account.id, binding.as_ref())
-                .await;
+            let metadata = if keyring_unavailable {
+                Err(ControlServiceError::Vault(VaultError::InteractionRequired))
+            } else {
+                self.load_identity_metadata_for_profile(account.id, binding.as_ref())
+                    .await
+            };
             let boundary_provider = metadata
                 .as_ref()
                 .ok()
@@ -4545,12 +4880,20 @@ impl ControlService {
                 Err(error @ ControlServiceError::Vault(VaultError::InteractionRequired)) => {
                     Err(error)
                 }
+                // A dismissed Secret Service prompt is not evidence of a
+                // broken credential. A fallback read would prompt again.
+                #[cfg(target_os = "linux")]
+                Err(error @ ControlServiceError::Vault(VaultError::Unavailable(_))) => Err(error),
                 Err(_) => self.load_warp_identity(account.id).await,
             };
+            let mut assigned_ipv4 = String::new();
+            let mut assigned_ipv6 = String::new();
             let (mut state, mut license_state, mut account_type, provider) = match identity {
                 Ok(identity)
                     if matches!(identity.provider(), IdentityProvider::ZeroTrust { .. }) =>
                 {
+                    assigned_ipv4 = identity.assigned_ipv4.to_string();
+                    assigned_ipv6 = identity.assigned_ipv6.to_string();
                     (
                         v1::ProfileIdentityState::Ready,
                         v1::LicenseState::NotApplicable,
@@ -4582,6 +4925,17 @@ impl ControlService {
                     String::new(),
                     boundary_provider.clone().unwrap_or_default(),
                 ),
+                Err(ControlServiceError::Vault(VaultError::Unavailable(_)))
+                    if cfg!(target_os = "linux") =>
+                {
+                    keyring_unavailable = true;
+                    (
+                        v1::ProfileIdentityState::Locked,
+                        v1::LicenseState::Unknown,
+                        String::new(),
+                        boundary_provider.clone().unwrap_or_default(),
+                    )
+                }
                 Err(_) => (
                     v1::ProfileIdentityState::Invalid,
                     v1::LicenseState::Unknown,
@@ -4615,6 +4969,8 @@ impl ControlService {
                 cleanup_pending,
                 provider: provider as i32,
                 organization,
+                assigned_ipv4,
+                assigned_ipv6,
                 registered_endpoint_ipv4: account
                     .managed_endpoint_ips
                     .as_ref()
@@ -5051,23 +5407,33 @@ impl ControlService {
             Err(error) => return Err(error),
         };
         let cleanup_id = previous.as_ref().map(|_| Uuid::new_v4());
-        if let (Some(cleanup_id), Some(previous)) = (cleanup_id, previous.as_ref()) {
-            self.persist_identity(cleanup_id, previous, None).await?;
-        }
-
+        // Record the backup ID before writing even the first vault record.
+        // Recovery must not restore an incomplete backup.
         let mut staged = current;
         staged.pending_identity_replacements.insert(
             profile_id,
             PendingIdentityReplacement {
                 backup_identity_id: cleanup_id,
-                armed: true,
+                armed: cleanup_id.is_none(),
             },
         );
-        if let Err(error) = self.persist(staged).await {
-            if let Some(cleanup_id) = cleanup_id {
-                let _ = self.vault.delete_identity(cleanup_id).await;
+        self.persist(staged).await?;
+        if let (Some(backup_id), Some(previous)) = (cleanup_id, previous.as_ref()) {
+            if let Err(error) = self.persist_identity(backup_id, previous, None).await {
+                self.recover_pending_identity_replacements_locked(Some(profile_id))
+                    .await?;
+                return Err(error);
             }
-            return Err(error);
+            self.update_config(move |config| {
+                let replacement = config
+                    .pending_identity_replacements
+                    .get_mut(&profile_id)
+                    .filter(|r| r.backup_identity_id == Some(backup_id))
+                    .ok_or(ControlServiceError::InvalidStoredIdentity)?;
+                replacement.armed = true;
+                Ok(())
+            })
+            .await?;
         }
 
         if let Err(error) = self.persist_identity(profile_id, new_identity, None).await {
@@ -5090,6 +5456,9 @@ impl ControlService {
             .persist_with_imported_scene(next, profile_id, consumer_endpoint)
             .await
         {
+            if error.commit_uncertain() {
+                return Err(error);
+            }
             if new_identity.license().is_some() {
                 let _ = ConsumerRegistrationClient::new()?
                     .unbind_license(new_identity)
@@ -5177,6 +5546,14 @@ impl ControlService {
         profile: Profile,
         routing_present: bool,
     ) -> Result<Profile, ControlServiceError> {
+        if let Some(node) = profile.active_region().and_then(|r| r.node.clone()) {
+            self.pin_gate_settings(&usque_core::vpngate::VpnGateSettings {
+                enabled: true,
+                selection: Some(node),
+                country: None,
+            })
+            .await?;
+        }
         // All profile APIs, including older clients, must pin an exact Gate
         // configuration before persisting its reference.
         if profile.custom_chain().is_none() {
@@ -5260,6 +5637,21 @@ impl ControlService {
                         usque_core::ConfigError::ChainExitCapabilityRequired,
                     ));
                 }
+                if self.config.read().await.network.exit_region.is_some()
+                    && active.exit_region.is_none()
+                {
+                    return Err(ControlServiceError::configuration(
+                        usque_core::ConfigError::InvalidExitRegion,
+                    ));
+                }
+                if let Some(node) = active.active_region().and_then(|r| r.node.clone()) {
+                    self.pin_gate_settings(&usque_core::vpngate::VpnGateSettings {
+                        enabled: true,
+                        selection: Some(node),
+                        country: None,
+                    })
+                    .await?;
+                }
                 self.pin_gate_settings(&active.vpn_gate).await?;
                 let mut network = SharedNetworkSettings::from_profile(active);
                 network
@@ -5297,7 +5689,15 @@ impl ControlService {
         Ok(profile_list_to_proto(&config))
     }
 
+    async fn check_profile_idle(&self, id: Uuid) -> Result<(), ControlServiceError> {
+        if self.connected_profile_id().await == Some(id) || self.profile_starting(id).await {
+            return Err(ControlServiceError::AlreadyConnected(id));
+        }
+        Ok(())
+    }
+
     async fn delete_profile(&self, id: Uuid) -> Result<(), ControlServiceError> {
+        self.check_profile_idle(id).await?;
         self.settings_intent.fetch_add(1, Ordering::SeqCst);
         {
             let config = self.config.read().await;
@@ -5323,6 +5723,7 @@ impl ControlService {
         #[cfg(windows)]
         self.clear_windows_connection_intent().await;
         let _mutation = self.mutation_lock.lock().await;
+        self.check_profile_idle(id).await?;
         let mut next = self.config.read().await.clone();
         let Some(index) = next.profiles.iter().position(|profile| profile.id == id) else {
             return Err(ControlServiceError::ProfileNotFound(id));
@@ -5355,7 +5756,7 @@ impl ControlService {
         {
             return Err(ControlServiceError::ProfileNotFound(id));
         }
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let cancellation = self.gate_connection_request().await;
         #[cfg(windows)]
         self.clear_windows_connection_intent().await;
@@ -5381,37 +5782,83 @@ impl ControlService {
                 "ACCOUNT_PROTECTION_UNAVAILABLE",
             ));
         }
+        #[cfg(target_os = "macos")]
+        let old_selection = next.active_profile_id;
         next.active_profile_id = Some(id);
         self.persist(next).await?;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if !cancellation.is_cancelled() {
-            let handed_off = self
+            #[cfg(any(windows, target_os = "linux"))]
+            if self
                 .retry_protected_target(id, &cancellation, false)
-                .await?;
-            if handed_off.is_none()
-                && let Some(previous) = previous.filter(|previous| previous.id != id)
+                .await?
+                .is_some()
             {
-                let mut target = self
-                    .config
-                    .read()
-                    .await
-                    .runtime_profile(id)
-                    .ok_or(ControlServiceError::ProfileNotFound(id))?;
-                self.hydrate_profile_subscription_endpoint(&mut target)
+                if let Some(previous) = previous {
+                    self.transfer_continuous_account(previous.id, id).await;
+                }
+                return Ok(());
+            }
+            if let Some(previous) = previous.filter(|previous| previous.id != id) {
+                // The cold plan replaces a macOS TUN under its existing guard.
+                // A proxy instead closes its listeners before starting the new account.
+                let result = self.switch_running_profile(id, &previous, intent).await;
+                #[cfg(target_os = "macos")]
+                if result.is_err()
+                    && !cancellation.is_cancelled()
+                    && self.settings_intent.load(Ordering::SeqCst) == intent
+                    && self
+                        .data_plane
+                        .lock()
+                        .await
+                        .as_ref()
+                        .is_none_or(|a| a.profile_id != id)
+                {
+                    self.update_config(move |config| {
+                        if config.active_profile_id == Some(id) {
+                            config.active_profile_id = old_selection;
+                        }
+                        Ok(())
+                    })
                     .await?;
-                self.attach_proxy_auth(&mut target).await?;
-                Box::pin(self.execute_settings_plan(
-                    &target,
-                    &previous,
-                    usque_core::ReconfigureClass::ColdReconnect,
-                    intent,
-                ))
-                .await?;
+                }
+                result?;
             }
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let _ = (intent, previous);
         Ok(())
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    async fn switch_running_profile(
+        &self,
+        id: Uuid,
+        previous: &Profile,
+        intent: u64,
+    ) -> Result<(), ControlServiceError> {
+        let mut target = self
+            .config
+            .read()
+            .await
+            .runtime_profile(id)
+            .ok_or(ControlServiceError::ProfileNotFound(id))?;
+        target.apply_region_transport();
+        self.hydrate_profile_subscription_endpoint(&mut target)
+            .await?;
+        self.attach_proxy_auth(&mut target).await?;
+        self.transfer_continuous_account(previous.id, id).await;
+        let result = Box::pin(self.execute_settings_plan(
+            &target,
+            previous,
+            usque_core::ReconfigureClass::ColdReconnect,
+            intent,
+        ))
+        .await;
+        if result.is_err() {
+            self.transfer_continuous_account(id, previous.id).await;
+        }
+        result
     }
 
     /// Roll back an identity replacement that was interrupted after its vault
@@ -5610,18 +6057,19 @@ impl ControlService {
         self.update_config(move |latest| {
             next.network = latest.network.clone();
             next.initial_identity_operation = latest.initial_identity_operation.clone();
-            if let Some(endpoint) = endpoint {
-                next.scenarios = latest.scenarios.clone();
-                if usque_core::scenarios::add_imported_endpoint_scene(
+            next.scenarios = latest.scenarios.clone();
+            next.scenario_selection = latest.scenario_selection.clone();
+            next.last_scenario_switch = latest.last_scenario_switch.clone();
+            if let Some(endpoint) = endpoint
+                && usque_core::scenarios::add_imported_endpoint_scene(
                     &mut next,
                     profile_id,
                     endpoint.ipv4,
                     endpoint.ipv6,
                 )
                 .is_none()
-                {
-                    tracing::info!("the imported endpoint pair was not saved as a scene");
-                }
+            {
+                tracing::info!("the imported endpoint pair was not saved as a scene");
             }
             *latest = next;
             Ok(())
@@ -5635,9 +6083,24 @@ impl ControlService {
     ) -> Result<T, ControlServiceError> {
         let mut config = self.config.write().await;
         let store = self.store.clone();
-        let (next, result) = tokio::task::spawn_blocking(move || store.update(change))
-            .await
-            .map_err(|error| ControlServiceError::PersistenceWorker(error.to_string()))??;
+        let (next, result) =
+            tokio::task::spawn_blocking(move || store.update_with_commit_status(change))
+                .await
+                .map_err(|error| ControlServiceError::PersistenceWorker(error.to_string()))??;
+        #[cfg(test)]
+        let result =
+            if self
+                .uncertain_after_writes
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                == Ok(1)
+            {
+                Err(StoreError::CommitUncertain(std::io::Error::other(
+                    "injected directory sync failure",
+                ))
+                .into())
+            } else {
+                result
+            };
         let gate_changed = next.network.vpn_gate.selection != config.network.vpn_gate.selection;
         *config = next;
         if gate_changed {
@@ -5651,7 +6114,16 @@ impl ControlService {
             let store = usque_core::vpngate::CatalogueStore::new(&self.cache_dir);
             let _ = tokio::task::spawn_blocking(move || store.retain_selections(&retained)).await;
         }
-        Ok(result)
+        result
+    }
+}
+
+impl ControlServiceError {
+    fn commit_uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::Persistence(StoreError::CommitUncertain(_)) | Self::PersistenceWorker(_)
+        )
     }
 }
 
@@ -5661,6 +6133,12 @@ pub enum ControlServiceError {
     Scenario(#[from] usque_core::scenarios::ScenarioError),
     #[error("{0}")]
     EndpointSubscription(#[from] usque_core::endpoint_subscriptions::SubscriptionError),
+    #[error("{0}")]
+    PerApp(#[from] usque_core::PerAppError),
+    #[error("desktop per-app requests require the versioned draft protocol")]
+    PerAppUpgradeRequired,
+    #[error("application routing could not be confirmed for the current connection ({0})")]
+    PerAppSession(&'static str),
     #[error("{0}")]
     ScenarioUnavailable(&'static str),
     #[error("{0}")]
@@ -5704,9 +6182,7 @@ pub enum ControlServiceError {
     #[error("macOS background service could not confirm network cleanup: {0}")]
     MacAgentRecovery(std::io::Error),
     #[cfg(target_os = "macos")]
-    #[error(
-        "VPN protection is retained; disconnect it before starting a temporary VPN Gate WARP session"
-    )]
+    #[error("VPN protection is retained. Disconnect before downloading VPN Gate data.")]
     MacWarpConnectionRequired,
     #[cfg(target_os = "linux")]
     #[error("{0}")]
@@ -5716,6 +6192,7 @@ pub enum ControlServiceError {
     LinuxPlatform {
         detail: Option<Box<usque_ipc::agent_v1::LinuxFailureDetail>>,
         retryable: bool,
+        service_hint: Option<&'static str>,
     },
     #[error("Windows automatic recovery is pending")]
     PlatformRecoveryPending {
@@ -5830,6 +6307,9 @@ impl ControlServiceError {
                         | usque_core::endpoint_subscriptions::SubscriptionError::Timeout
                 ),
             ),
+            Self::PerApp(error) => (error.code(), false),
+            Self::PerAppUpgradeRequired => ("PER_APP_UPGRADE_REQUIRED", false),
+            Self::PerAppSession(code) => (*code, false),
             Self::ScenarioUnavailable(code) => (*code, true),
             Self::InvalidRequest(_) | Self::InvalidConfiguration(_) => ("INVALID_ARGUMENT", false),
             Self::InvalidDirectDnsConfiguration { code, .. } => (*code, false),
@@ -5872,7 +6352,11 @@ impl ControlServiceError {
             #[cfg(target_os = "linux")]
             Self::LinuxSystemProxy(error) => (error.code(), error.retryable()),
             #[cfg(target_os = "linux")]
-            Self::LinuxPlatform { retryable, .. } => ("LINUX_PLATFORM_FAILED", *retryable),
+            Self::LinuxPlatform {
+                retryable,
+                service_hint,
+                ..
+            } => (service_hint.unwrap_or("LINUX_PLATFORM_FAILED"), *retryable),
             Self::PlatformRecoveryPending { .. } => ("WINDOWS_RECOVERY_PENDING", true),
             Self::PlatformRecovery {
                 code, retryable, ..
@@ -5959,6 +6443,7 @@ fn connection_error_wire_code(code: ErrorCode) -> String {
     match code {
         ErrorCode::AuthenticationFailed => "AUTHENTICATION_FAILED".to_owned(),
         ErrorCode::MissingCredential => "MISSING_CREDENTIAL".to_owned(),
+        ErrorCode::SecureStorageFailed => "SECURE_STORAGE_FAILED".to_owned(),
         ErrorCode::WindowsRecoveryFailed => "WINDOWS_RECOVERY_FAILED".to_owned(),
         ErrorCode::WindowsRecoveryExhausted => "WINDOWS_RECOVERY_EXHAUSTED".to_owned(),
         ErrorCode::WindowsRecoveryBlocked => "WINDOWS_RECOVERY_BLOCKED".to_owned(),
@@ -6049,6 +6534,8 @@ fn connection_error_for(error: &ControlServiceError) -> ConnectionError {
         ControlServiceError::Vault(VaultError::InteractionRequired) => {
             ErrorCode::MacosKeychainAccessRequired
         }
+        #[cfg(target_os = "linux")]
+        ControlServiceError::Vault(VaultError::Unavailable(_)) => ErrorCode::SecureStorageFailed,
         ControlServiceError::Vault(_) => ErrorCode::MissingCredential,
         _ => ErrorCode::Internal,
     };
@@ -6158,6 +6645,7 @@ fn registration_options(device_name: String, locale: String) -> RegistrationOpti
     RegistrationOptions {
         terms_accepted: true,
         model: desktop_registration_model().to_owned(),
+        use_p384: false,
         device_name: nonempty(device_name),
         locale: if locale.trim().is_empty() {
             "en_US".to_owned()
@@ -6261,6 +6749,8 @@ fn profile_from_proto(source: v1::Profile) -> Result<Profile, ControlServiceErro
         Ok(v1::TlsFingerprint::Unspecified) => usque_core::TlsFingerprint::default(),
         Ok(v1::TlsFingerprint::Default) => usque_core::TlsFingerprint::Default,
         Ok(v1::TlsFingerprint::Chrome155) => usque_core::TlsFingerprint::Chrome155,
+        Ok(v1::TlsFingerprint::DefaultPq) => usque_core::TlsFingerprint::DefaultPq,
+        Ok(v1::TlsFingerprint::Chrome155Pq) => usque_core::TlsFingerprint::Chrome155Pq,
         _ => {
             return Err(ControlServiceError::InvalidRequest(
                 "unknown TLS fingerprint".to_owned(),
@@ -6490,8 +6980,35 @@ fn profile_from_proto(source: v1::Profile) -> Result<Profile, ControlServiceErro
                     .map_err(ControlServiceError::configuration)
             })
             .collect::<Result<Vec<_>, _>>()?,
+        mesh_inbound: source.mesh_inbound,
+        exit_region: source
+            .exit_region
+            .map(|r| {
+                if r.node.as_ref().is_some_and(|n| !n.enabled) {
+                    return Err(ControlServiceError::configuration(
+                        usque_core::ConfigError::InvalidExitRegion,
+                    ));
+                }
+                let region = usque_core::exit_region::ExitRegionSettings {
+                    enabled: r.enabled,
+                    country: r.country,
+                    node: vpngate::settings_from_proto(r.node)?.selection,
+                    custom: r.custom.map(chain_exit::settings_from_proto).transpose()?,
+                    direct: r.direct,
+                };
+                region
+                    .validate()
+                    .map_err(ControlServiceError::configuration)?;
+                Ok(Box::new(region))
+            })
+            .transpose()?,
+        private_network: source
+            .private_network
+            .try_into()
+            .map_err(ControlServiceError::configuration)?,
         allow_lan: source.allow_lan,
         disable_quic: source.disable_quic,
+        warp_ipv4_only: source.warp_ipv4_only,
         split_exclusions: source
             .split_exclusions
             .iter()
@@ -6623,6 +7140,23 @@ pub(crate) fn profile_to_proto(profile: &Profile) -> v1::Profile {
         congestion_control: congestion::to_proto(profile.congestion_control),
         tls_fingerprint: tls_fingerprint_to_proto(profile.tls_fingerprint),
         masque_connections: Some(u32::from(profile.masque_connections)),
+        private_network: profile.private_network.clone().into(),
+        mesh_inbound: profile.mesh_inbound,
+        exit_region: profile
+            .exit_region
+            .as_ref()
+            .map(|r| v1::ExitRegionSettings {
+                enabled: r.enabled,
+                country: r.country.clone(),
+                node: r.node.as_ref().map(|s| v1::VpnGateSettings {
+                    enabled: true,
+                    server_id: s.server_id.clone(),
+                    config_sha256: s.config_sha256.clone(),
+                    ..Default::default()
+                }),
+                custom: r.custom.as_ref().map(chain_exit::settings_to_proto),
+                direct: r.direct,
+            }),
         id: profile.id.to_string(),
         name: profile.name.clone(),
         mode: match profile.mode {
@@ -6670,6 +7204,7 @@ pub(crate) fn profile_to_proto(profile: &Profile) -> v1::Profile {
             .collect(),
         allow_lan: profile.allow_lan,
         disable_quic: profile.disable_quic,
+        warp_ipv4_only: profile.warp_ipv4_only,
         split_exclusions: profile
             .split_exclusions
             .iter()
@@ -6829,6 +7364,8 @@ fn tls_fingerprint_to_proto(preset: usque_core::TlsFingerprint) -> i32 {
     match preset {
         usque_core::TlsFingerprint::Default => v1::TlsFingerprint::Default as i32,
         usque_core::TlsFingerprint::Chrome155 => v1::TlsFingerprint::Chrome155 as i32,
+        usque_core::TlsFingerprint::DefaultPq => v1::TlsFingerprint::DefaultPq as i32,
+        usque_core::TlsFingerprint::Chrome155Pq => v1::TlsFingerprint::Chrome155Pq as i32,
     }
 }
 
@@ -6917,12 +7454,16 @@ fn current_capabilities() -> v1::Capabilities {
         automatic_endpoints: true,
         endpoint_presets: true,
         zero_trust_endpoint_editing: true,
+        zero_trust_private_network: true,
+        exit_region: true,
+        mesh_inbound: true,
         routing_rules: cfg!(any(windows, target_os = "macos", target_os = "linux")),
         live_ads_rules: cfg!(any(windows, target_os = "macos", target_os = "linux")),
         chain_openvpn_multi_endpoint: cfg!(any(windows, target_os = "macos", target_os = "linux")),
         vpn_gate_tcp: true,
         vpn_gate_pool_favorites: true,
         vpn_gate_epoch_requests: true,
+        vpn_gate_country: true,
         max_masque_connections: u32::from(usque_core::MAX_MASQUE_CONNECTIONS),
         l4_masque_connections: true,
         max_routing_rules_per_kind: if cfg!(any(windows, target_os = "macos", target_os = "linux"))
@@ -6973,12 +7514,19 @@ fn current_capabilities() -> v1::Capabilities {
         license_management: true,
         warp_secret_export: true,
         warp_config_import: true,
+        p384_device_keys: true,
+        per_app_proxy: false,
+        desktop_per_app_drafts: cfg!(any(windows, target_os = "macos", target_os = "linux")),
+        // Runtime state is queried separately and never inferred from these bits.
+        desktop_per_app_enforcement: cfg!(windows),
+        desktop_per_app_sessions: cfg!(windows),
         diagnostics_sessions: true,
         connection_timeline: true,
         deep_diagnostics: true,
         network_quality: usque_transport::PRODUCTION_NETWORK_FEATURES.network_quality_metrics,
         encrypted_direct_dns: usque_transport::ENCRYPTED_DIRECT_DNS_ENABLED,
         encrypted_warp_dns: usque_transport::ENCRYPTED_DIRECT_DNS_ENABLED,
+        warp_ipv4_only: true,
         quic_migration: usque_transport::PRODUCTION_NETWORK_FEATURES.quic_migration,
         automatic_pmtu: usque_transport::PRODUCTION_NETWORK_FEATURES.automatic_pmtu,
         endpoint_subscriptions: true,
@@ -6988,8 +7536,29 @@ fn current_capabilities() -> v1::Capabilities {
     }
 }
 
+/// Kinds only. The transport never reports a server, account or address.
+fn region_to_proto(region: &usque_transport::RegionProgress) -> v1::RegionStatus {
+    v1::RegionStatus {
+        searching: region.searching,
+        target_country: region.target_country.clone(),
+        attempts: region.attempts,
+        max_attempts: region.max_attempts,
+        deadline_unix_ms: region.deadline_unix_ms,
+        sources: region
+            .sources
+            .iter()
+            .map(|source| (*source).to_owned())
+            .collect(),
+        verified_country: region.verified_country.clone(),
+        source: region.source.to_owned(),
+    }
+}
+
 pub(crate) fn snapshot_to_proto(snapshot: &ConnectionSnapshot) -> v1::ConnectionSnapshot {
     v1::ConnectionSnapshot {
+        region_helper_country: snapshot.region_helper_country.clone(),
+        // Added with the live gate status in `snapshot_with_quality_to_proto`.
+        region: None,
         endpoint_source: snapshot
             .endpoint_source
             .map(|source| source.as_str().to_owned())
@@ -7140,35 +7709,6 @@ fn frontend_status_to_proto(status: &FrontendStatus) -> v1::FrontendStatus {
     }
 }
 
-fn exit_probe_for_session(
-    profile: &Profile,
-    runtime: &ActiveRuntime,
-    listener_auth: Option<&ProxyAuthCredentials>,
-) -> Option<IpSbProbe> {
-    // Provider contract tests have no system VPN/filter. Even a diagnostic DNS
-    // lookup must not escape their loopback-only transport boundary.
-    #[cfg(all(test, target_os = "macos"))]
-    if matches!(runtime, ActiveRuntime::MacVpn(_)) {
-        return None;
-    }
-    let loopback = runtime
-        .listeners()
-        .iter()
-        .copied()
-        .find(|address| address.ip().is_loopback());
-    if profile.frontends.socks5 {
-        loopback
-            .and_then(|listener| IpSbProbe::through_socks_with_auth(listener, listener_auth).ok())
-    } else if profile.frontends.http {
-        loopback
-            .and_then(|listener| IpSbProbe::through_http_with_auth(listener, listener_auth).ok())
-    } else if profile.frontends.tunnel {
-        IpSbProbe::new().ok()
-    } else {
-        None
-    }
-}
-
 async fn apply_exit_info(
     state: &Mutex<StateMachine>,
     data_plane: &DataPlaneSlot,
@@ -7176,20 +7716,32 @@ async fn apply_exit_info(
     session_generation: u64,
     exit: ExitInfo,
 ) {
-    let data_plane = data_plane.lock().await;
-    let Some(active) = data_plane.as_ref() else {
+    let mut data_plane = data_plane.lock().await;
+    let Some(active) = data_plane.as_mut() else {
         return;
     };
     if active.profile_id != profile_id || active.session_generation != session_generation {
         return;
     }
     let mut state = state.lock().await;
+    // A continuous proxy may already be serving the probe before the next
+    // status tick observes its carrier. Keep that result with this session
+    // only. The status path still owns the transition to Connected.
+    if matches!(
+        state.snapshot().phase,
+        ConnectionPhase::ConnectingHttp3 | ConnectionPhase::ConnectingHttp2
+    ) && matches!(active.runtime.health(), RuntimeHealth::Connected { .. })
+    {
+        active.startup_exit = Some((session_generation, Box::new(exit)));
+        return;
+    }
     if !matches!(
         state.snapshot().phase,
         ConnectionPhase::Connected | ConnectionPhase::Degraded | ConnectionPhase::Reconnecting
     ) {
         return;
     }
+    active.startup_exit = None;
     state.set_exit_info(exit);
 }
 
@@ -7206,13 +7758,9 @@ fn exit_to_proto(exit: &ExitInfo) -> v1::ExitInfo {
 fn location_to_proto(location: &usque_core::GeoLocation) -> v1::GeoLocation {
     v1::GeoLocation {
         ip: location.ip.to_string(),
-        country_code: location.country_code.clone().unwrap_or_default(),
-        country: location.country.clone().unwrap_or_default(),
-        region: location.region.clone().unwrap_or_default(),
-        city: location.city.clone().unwrap_or_default(),
-        // Preserve the legacy wire field without advertising a remote asset.
-        flag_url: String::new(),
-        flag_svg: location.flag_svg.clone().unwrap_or_default(),
+        country_code: location.country_code.clone(),
+        // The interface names the country and draws its flag from the code.
+        ..Default::default()
     }
 }
 
@@ -7487,6 +8035,8 @@ mod tests {
                 managed_endpoint_ips: None,
                 zero_trust_endpoint_override: None,
                 zero_trust_subscription_id: None,
+                private_network: Default::default(),
+                mesh_inbound: false,
             });
         }
         config.validate().unwrap();
@@ -8004,6 +8554,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_exit_probe_waits_for_the_same_proxy_session_to_be_reported_connected() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = ControlService::open_with_vault(
+            ConfigStore::new(dir.path().join("config.json")),
+            Arc::new(MemoryVault::default()),
+        )
+        .unwrap();
+        let mut profile = service.config_snapshot().await.active_profile().unwrap();
+        profile.frontends.tunnel = false;
+        profile.frontends.socks5 = true;
+        profile.canonicalize_mode();
+        service
+            .install_test_session(profile.clone(), false, 0)
+            .await
+            .unwrap();
+        let exit = ExitInfo {
+            ipv4: Some("192.0.2.10".parse().unwrap()),
+            ipv6: None,
+            ipv4_location: None,
+            ipv6_location: None,
+            checked_at: usque_core::UtcTimestamp::now(),
+        };
+        for superseded in [true, false] {
+            // The continuous proxy is ready before the next status tick.
+            {
+                let mut state = service.state.lock().await;
+                *state = StateMachine::default();
+                state.transition(ConnectionPhase::Preparing).unwrap();
+                state.transition(ConnectionPhase::ConnectingHttp3).unwrap();
+            }
+            let generation = service
+                .data_plane
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .session_generation;
+            apply_exit_info(
+                &service.state,
+                &service.data_plane,
+                profile.id,
+                generation,
+                exit.clone(),
+            )
+            .await;
+            assert!(service.state.lock().await.snapshot().exit.is_none());
+            if superseded {
+                service
+                    .data_plane
+                    .lock()
+                    .await
+                    .as_mut()
+                    .unwrap()
+                    .session_generation = service.next_session_generation();
+            }
+            let snapshot = service.status_snapshot().await;
+            assert_eq!(snapshot.phase, ConnectionPhase::Connected);
+            assert_eq!(snapshot.exit.as_ref(), (!superseded).then_some(&exit));
+        }
+    }
+
+    #[tokio::test]
     async fn late_exit_probe_applies_only_while_the_same_session_is_up() {
         let directory = tempfile::tempdir().unwrap();
         let service = ControlService::open_with_vault(
@@ -8136,7 +8748,12 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct MemoryVault {
+        pub(crate) pause_put: std::sync::atomic::AtomicBool,
+        pub(crate) put_started: tokio::sync::Notify,
+        pub(crate) finish_put: tokio::sync::Notify,
         records: Mutex<HashMap<(Uuid, SecretRecord), Vec<u8>>>,
+        #[cfg(target_os = "linux")]
+        unavailable_reads: std::sync::atomic::AtomicUsize,
         #[cfg(target_os = "macos")]
         requires_approval: bool,
     }
@@ -8149,6 +8766,10 @@ mod tests {
             record: SecretRecord,
             value: &[u8],
         ) -> Result<(), VaultError> {
+            if record == SecretRecord::TunnelToken && self.pause_put.swap(false, Ordering::SeqCst) {
+                self.put_started.notify_one();
+                self.finish_put.notified().await;
+            }
             self.records
                 .lock()
                 .await
@@ -8161,6 +8782,14 @@ mod tests {
             profile_id: Uuid,
             record: SecretRecord,
         ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+            #[cfg(target_os = "linux")]
+            if self
+                .unavailable_reads
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(VaultError::Unavailable("cancelled".into()));
+            }
             #[cfg(target_os = "macos")]
             if self.requires_approval && !usque_platform::macos_keychain::interaction_allowed() {
                 return Err(VaultError::InteractionRequired);
@@ -8219,6 +8848,62 @@ mod tests {
             consumer_license_presentation(ConsumerEntitlement::Free),
             (v1::LicenseState::Free, "Free".to_owned())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keyring_failure_keeps_the_request_error_in_connection_snapshots() {
+        let unavailable = ControlServiceError::Vault(VaultError::Unavailable("cancelled".into()));
+        let missing = ControlServiceError::MissingCredential("identity");
+        for (error, expected, retryable) in [
+            (unavailable, "SECURE_STORAGE_FAILED", true),
+            (missing, "MISSING_CREDENTIAL", false),
+        ] {
+            let connection = connection_error_for(&error);
+            assert_eq!(error.as_structured_error().code, expected);
+            assert_eq!(connection_error_wire_code(connection.code), expected);
+            assert_eq!(connection.retryable, retryable);
+            assert!(!continuous_connection::retry_network_error(&error));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_linux_keyring_read_waits_for_a_new_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(MemoryVault::default());
+        let service = ControlService::open_with_vault(
+            ConfigStore::new(dir.path().join("config.json")),
+            vault.clone(),
+        )
+        .unwrap();
+        let id = service.config_snapshot().await.profiles[0].id;
+        let identity = test_identity(IdentityProvider::Consumer, None);
+        service.persist_identity(id, &identity, None).await.unwrap();
+        let second = Uuid::new_v4();
+        service
+            .config
+            .write()
+            .await
+            .insert_account(second, "Second".into(), None)
+            .unwrap();
+        service
+            .persist_identity(second, &identity, None)
+            .await
+            .unwrap();
+        vault.unavailable_reads.store(1, Ordering::SeqCst);
+        // Only the first read fails. A second lookup during this same request
+        // would turn a cancelled unlock into a ready, auto-connecting account.
+        for expected in [
+            v1::ProfileIdentityState::Locked,
+            v1::ProfileIdentityState::Ready,
+        ] {
+            let catalog = service.profile_catalog().await;
+            assert_eq!(catalog.identity_statuses.len(), 2);
+            for status in catalog.identity_statuses {
+                assert_eq!(status.state, expected as i32);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -8517,6 +9202,7 @@ mod tests {
                 server_id: format!("v1:{}", "0".repeat(64)),
                 config_sha256: "1".repeat(64),
             }),
+            country: None,
         };
         assert!(matches!(
             service.upsert_profile(profile).await,
@@ -8743,7 +9429,7 @@ mod tests {
         assert!(capabilities.encrypted_direct_dns);
         assert!(capabilities.quic_migration);
         assert!(capabilities.automatic_pmtu);
-        assert_eq!(capabilities.tls_fingerprints, [1, 3]);
+        assert_eq!(capabilities.tls_fingerprints, [1, 3, 4, 5]);
     }
 
     #[tokio::test]
@@ -8851,6 +9537,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_receipt_requires_matching_success_and_never_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = ControlService::open_with_vault(
+            ConfigStore::new(dir.path().join("config.json")),
+            Arc::new(MemoryVault::default()),
+        )
+        .unwrap();
+        let id = Uuid::new_v4();
+        let clear = |id: Uuid, query_only: bool| {
+            request(
+                "reset",
+                control_request::Payload::ClearAllData(v1::ClearAllDataRequest {
+                    confirmed: !query_only,
+                    operation_id: id.to_string(),
+                    query_only,
+                }),
+            )
+        };
+        let download = svc.geo_downloads.read().await;
+        assert!(svc.handle(clear(id, false)).await.error.is_some());
+        assert!(svc.handle(clear(id, true)).await.error.is_some());
+        drop(download);
+        assert!(svc.handle(clear(id, false)).await.error.is_none());
+        let download = svc.geo_downloads.read().await;
+        assert!(
+            svc.handle(clear(Uuid::new_v4(), true))
+                .await
+                .error
+                .is_some()
+        );
+        assert!(svc.handle(clear(id, true)).await.error.is_none());
+        assert!(svc.handle(clear(id, false)).await.error.is_none());
+        drop(download);
+    }
+
+    #[tokio::test]
     async fn retry_and_clear_all_data_are_real_control_operations() {
         let directory = tempfile::tempdir().unwrap();
         let config_path = directory.path().join("config.json");
@@ -8895,6 +9617,7 @@ mod tests {
                 "clear-unconfirmed",
                 control_request::Payload::ClearAllData(v1::ClearAllDataRequest {
                     confirmed: false,
+                    ..Default::default()
                 }),
             ))
             .await;
@@ -8913,7 +9636,10 @@ mod tests {
         let cleared = service
             .handle(request(
                 "clear-confirmed",
-                control_request::Payload::ClearAllData(v1::ClearAllDataRequest { confirmed: true }),
+                control_request::Payload::ClearAllData(v1::ClearAllDataRequest {
+                    confirmed: true,
+                    ..Default::default()
+                }),
             ))
             .await;
         assert!(cleared.error.is_none(), "{:?}", cleared.error);
@@ -9197,6 +9923,32 @@ mod tests {
     }
 
     #[test]
+    fn warp_exit_wire_fields_are_append_only_and_default_to_dual_stack() {
+        let wire = v1::Profile {
+            warp_ipv4_only: true,
+            ..Default::default()
+        };
+        assert_eq!(&usque_ipc::encode_frame(&wire).unwrap()[4..], &[0xf8, 1, 1]);
+        let capabilities = v1::Capabilities {
+            warp_ipv4_only: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            &usque_ipc::encode_frame(&capabilities).unwrap()[4..],
+            &[0xc8, 4, 1]
+        );
+        assert!(current_capabilities().warp_ipv4_only);
+        for warp_ipv4_only in [false, true] {
+            let profile = Profile {
+                warp_ipv4_only,
+                ..Profile::default()
+            };
+            let roundtrip = profile_from_proto(profile_to_proto(&profile)).unwrap();
+            assert_eq!(roundtrip.warp_ipv4_only, warp_ipv4_only);
+        }
+    }
+
+    #[test]
     fn encrypted_warp_dns_appends_profile_and_capability_wire_fields() {
         let profile = v1::Profile {
             warp_dns: Some(v1::WarpDnsSettings {
@@ -9340,6 +10092,7 @@ mod tests {
             .handle(request(
                 "terms",
                 control_request::Payload::ProvisionIdentity(v1::ProvisionIdentityRequest {
+                    use_p384: false,
                     profile_id: profile_id.clone(),
                     warp_secret: b"not-used".to_vec(),
                     terms_accepted: false,
@@ -9362,6 +10115,7 @@ mod tests {
             .handle(request(
                 "stray",
                 control_request::Payload::ProvisionIdentity(v1::ProvisionIdentityRequest {
+                    use_p384: false,
                     profile_id: profile_id.clone(),
                     warp_secret: vec![0xff],
                     terms_accepted: true,
@@ -9383,6 +10137,7 @@ mod tests {
                 "encoding",
                 control_request::Payload::ProvisionIdentity(v1::ProvisionIdentityRequest {
                     profile_id,
+                    use_p384: false,
                     warp_secret: vec![0xff],
                     terms_accepted: true,
                     locale: "en_US".to_owned(),
@@ -9422,6 +10177,7 @@ mod tests {
                     v1::CreateProfileWithIdentityRequest {
                         profile: Some(profile_to_proto(&profile)),
                         identity: Some(v1::IdentityProvisioning {
+                            use_p384: false,
                             method: v1::IdentityProvisioningMethod::ImportSecret as i32,
                             warp_secret: b"not-a-valid-secret".to_vec(),
                             terms_accepted: true,
@@ -9515,13 +10271,15 @@ mod tests {
         };
         if let Some(exit) = exit {
             if exit.ipv4.is_empty() && exit.ipv6.is_empty() {
-                eprintln!("IP.SB returned no exit address; tunnel remains healthy by contract");
+                eprintln!(
+                    "Cloudflare returned no exit address; tunnel remains healthy by contract"
+                );
             }
             if exit.ipv4_location.is_none() && exit.ipv6_location.is_none() {
-                eprintln!("IP.SB geo lookup was unavailable; tunnel remains healthy by contract");
+                eprintln!("the exit country is unknown; tunnel remains healthy by contract");
             }
         } else {
-            eprintln!("IP.SB exit lookup was unavailable; tunnel remains healthy by contract");
+            eprintln!("the exit lookup was unavailable; tunnel remains healthy by contract");
         }
 
         let mut proxy = tokio::net::TcpStream::connect("127.0.0.1:1080")
@@ -10981,7 +11739,7 @@ mod tests {
             legacy.tls_fingerprint = retired_or_unknown;
             assert!(profile_from_proto(legacy.clone()).is_err());
         }
-        assert_eq!(current_capabilities().tls_fingerprints, [1, 3]);
+        assert_eq!(current_capabilities().tls_fingerprints, [1, 3, 4, 5]);
     }
 
     #[tokio::test]
@@ -11649,5 +12407,421 @@ mod tests {
             request_id: id.to_owned(),
             payload: Some(payload),
         }
+    }
+
+    #[derive(Default)]
+    struct AuditVault {
+        inner: MemoryVault,
+        fail: std::sync::atomic::AtomicBool,
+        pause: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl SecretVault for AuditVault {
+        async fn put(&self, id: Uuid, r: SecretRecord, v: &[u8]) -> Result<(), VaultError> {
+            self.inner.put(id, r, v).await
+        }
+
+        async fn get(
+            &self,
+            id: Uuid,
+            r: SecretRecord,
+        ) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
+            if self.pause.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                tokio::time::timeout(std::time::Duration::from_secs(10), self.release.notified())
+                    .await
+                    .expect("mock vault must be released");
+            }
+            self.inner.get(id, r).await
+        }
+
+        async fn delete(&self, id: Uuid, r: SecretRecord) -> Result<(), VaultError> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(VaultError::Unavailable("test-only".into()));
+            }
+            self.inner.delete(id, r).await
+        }
+    }
+
+    fn state_audit_fixture() -> (tempfile::TempDir, Arc<AuditVault>, ControlService) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(AuditVault::default());
+        let svc = ControlService::open_with_vault(
+            ConfigStore::new(dir.path().join("config.json")),
+            vault.clone(),
+        )
+        .unwrap();
+        (dir, vault, svc)
+    }
+
+    async fn audit_staged(svc: &ControlService, vault: &AuditVault) -> Uuid {
+        let id = Uuid::new_v4();
+        svc.update_config(move |cfg| {
+            cfg.pending_identity_creations.push(id);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        vault
+            .put(id, SecretRecord::AccessToken, b"dummy")
+            .await
+            .unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn state_audit_clear_incomplete_creation() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let id = audit_staged(&svc, &vault).await;
+        vault.fail.store(true, Ordering::SeqCst);
+        assert!(svc.reap_pending_identity_deletions().await.is_err());
+        vault.fail.store(false, Ordering::SeqCst);
+        svc.clear_all_data(true).await.unwrap();
+        svc.reap_pending_identity_deletions().await.unwrap();
+        let pending = svc.store.load().unwrap().pending_identity_creations.len();
+        let retained = vault
+            .get(id, SecretRecord::AccessToken)
+            .await
+            .unwrap()
+            .is_some();
+        eprintln!(
+            "after successful clear and reaper: staged record exists={retained}, pending={pending}"
+        );
+        assert!(!retained);
+    }
+
+    #[tokio::test]
+    async fn state_audit_abort_keeps_failed_creation_tombstone() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let id = audit_staged(&svc, &vault).await;
+        vault.fail.store(true, Ordering::SeqCst);
+        svc.abort_pending_identity_creation(id).await;
+        let was_pending = svc
+            .store
+            .load()
+            .unwrap()
+            .pending_identity_creations
+            .contains(&id);
+        vault.fail.store(false, Ordering::SeqCst);
+        svc.reap_pending_identity_deletions().await.unwrap();
+        let retained = vault
+            .get(id, SecretRecord::AccessToken)
+            .await
+            .unwrap()
+            .is_some();
+        eprintln!(
+            "after failed abort then working reaper: kept retry id={was_pending}, staged record exists={retained}"
+        );
+        assert!(was_pending && !retained);
+    }
+
+    #[tokio::test]
+    async fn post_rename_failure_preserves_created_identity_and_visible_config() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let id = audit_staged(&svc, &vault).await;
+        let profile = Profile {
+            id,
+            name: "Created".into(),
+            ..svc.config_snapshot().await.active_profile().unwrap()
+        };
+        let identity = test_identity(IdentityProvider::Consumer, None);
+        svc.persist_identity(id, &identity, None).await.unwrap();
+        svc.uncertain_after_writes.store(1, Ordering::SeqCst);
+        let error = svc
+            .commit_pending_profile_identity(
+                profile,
+                IdentityProvider::Consumer,
+                IdentityCommitEffects::managed(None),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.commit_uncertain());
+        assert!(svc.store.load().unwrap().account(id).is_some());
+        assert!(svc.config_snapshot().await.account(id).is_some());
+        svc.reap_pending_identity_deletions_locked().await.unwrap();
+        assert_eq!(
+            svc.load_warp_identity(id).await.unwrap().device_id(),
+            identity.device_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn post_rename_failure_does_not_rollback_new_identity_or_lose_backup() {
+        let (_dir, _vault, svc) = state_audit_fixture();
+        let id = svc.config_snapshot().await.active_profile_id.unwrap();
+        let old = test_identity(IdentityProvider::Consumer, None);
+        let new = test_identity(IdentityProvider::Consumer, None);
+        svc.persist_identity(id, &old, None).await.unwrap();
+        // Unarmed backup, armed backup, then final identity commit.
+        svc.uncertain_after_writes.store(3, Ordering::SeqCst);
+        let error = svc
+            .replace_identity_records_locked(id, &new, IdentityCommitEffects::managed(None))
+            .await
+            .unwrap_err();
+        assert!(error.commit_uncertain());
+        let disk = svc.store.load().unwrap();
+        assert!(disk.pending_identity_replacements.is_empty());
+        let backup = disk.pending_identity_deletions[0];
+        assert_eq!(
+            svc.load_warp_identity(backup).await.unwrap().device_id(),
+            old.device_id()
+        );
+        svc.recover_pending_identity_replacements_locked(None)
+            .await
+            .unwrap();
+        assert_eq!(
+            svc.load_warp_identity(id).await.unwrap().device_id(),
+            new.device_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn state_audit_reset_discards_previous_session_profile() {
+        let (_dir, _vault, svc) = state_audit_fixture();
+        let mut old = svc.config_snapshot().await.active_profile().unwrap();
+        old.frontends.tunnel = true;
+        old.kill_switch = false;
+        old.congestion_control = usque_core::CongestionControlAlgorithm::Reno;
+        old.canonicalize_mode();
+        svc.install_test_session(old.clone(), true, 0)
+            .await
+            .unwrap();
+        svc.clear_all_data(true).await.unwrap();
+        let stored = svc.store.load().unwrap().active_profile().unwrap();
+        assert_eq!(stored.id, old.id);
+        let selected = svc.profile_for_startup(stored.id).await.unwrap();
+        eprintln!(
+            "default account reset: saved Kill Switch={} CC={:?}, next startup Kill Switch={} CC={:?}",
+            stored.kill_switch,
+            stored.congestion_control,
+            selected.kill_switch,
+            selected.congestion_control
+        );
+        assert_eq!(
+            (stored.kill_switch, stored.congestion_control),
+            (selected.kill_switch, selected.congestion_control)
+        );
+    }
+
+    #[tokio::test]
+    async fn state_audit_deleted_account_must_not_stay_live() {
+        let (_dir, _vault, svc) = state_audit_fixture();
+        let mut old = svc.config_snapshot().await.active_profile().unwrap();
+        old.frontends.tunnel = true;
+        old.canonicalize_mode();
+        let other = Profile {
+            id: Uuid::new_v4(),
+            name: "Second".to_string(),
+            ..old.clone()
+        };
+        svc.upsert_profile(other.clone()).await.unwrap();
+        svc.install_test_session(old.clone(), true, 0)
+            .await
+            .unwrap();
+        let reply = svc
+            .handle(request(
+                "delete",
+                control_request::Payload::DeleteProfile(v1::DeleteProfileRequest {
+                    profile_id: old.id.to_string(),
+                }),
+            ))
+            .await;
+        let disk = svc.store.load().unwrap();
+        let live = svc.connected_profile_id().await;
+        let phase = svc.status_snapshot().await.phase;
+        eprintln!(
+            "delete active: success={} removed_on_disk={} selected_other={} still_running_old={} phase={phase:?}",
+            reply.error.is_none(),
+            disk.account(old.id).is_none(),
+            disk.active_profile_id == Some(other.id),
+            live == Some(old.id)
+        );
+        svc.shutdown().await.unwrap();
+        assert_eq!(reply.error.unwrap().code, "ALREADY_CONNECTED");
+        assert!(disk.account(old.id).is_some());
+        assert_eq!(live, Some(old.id));
+    }
+
+    #[tokio::test]
+    async fn state_audit_concurrent_scenario_survives_identity_commit() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let cfg = svc.config_snapshot().await;
+        let id = cfg.active_profile_id.unwrap();
+        let mut template = usque_core::scenarios::ScenarioSettings::from_network(&cfg.network);
+        template.transport = usque_core::TransportPolicy::Http2;
+        vault.pause.store(true, Ordering::SeqCst);
+        let copy = svc.clone();
+        let identity = tokio::spawn(async move {
+            let _mutation = copy.mutation_lock.lock().await;
+            copy.replace_identity_locked(id, test_identity(IdentityProvider::Consumer, None), None)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), vault.entered.notified())
+            .await
+            .unwrap();
+        let scenario = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            svc.scenario_command(v1::ScenarioRequest {
+                command_json: serde_json::json!({
+                    "action":"save","name":"Saved while waiting","settings":template
+                })
+                .to_string(),
+            }),
+        )
+        .await
+        .expect("scene save blocked")
+        .unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(&scenario.metadata_json).unwrap();
+        assert_eq!(metadata["persisted"], true);
+        let before = svc.store.load().unwrap().scenarios.len();
+        vault.release.notify_one();
+        identity.await.unwrap().unwrap();
+        let after = svc.store.load().unwrap().scenarios.len();
+        eprintln!("confirmed scenario count before identity commit={before}, after={after}");
+        assert_eq!(before, 1);
+        assert_eq!(after, before);
+    }
+
+    #[tokio::test]
+    async fn recheck_custom_config_must_preserve_unowned_directories() {
+        let (dir, _, svc) = state_audit_fixture();
+        for name in ["geo", "vpngate"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("unrelated.txt"), "not an app file").unwrap();
+        }
+        svc.clear_all_data(true).await.unwrap();
+        let files =
+            ["geo", "vpngate"].map(|name| dir.path().join(name).join("unrelated.txt").exists());
+        assert_eq!(
+            files,
+            [true, true],
+            "a custom config path need not own its siblings"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit3_custom_path_non_app_files_are_untouched() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::new(dir.path().join("custom.json"))
+            .with_scoped_cache()
+            .unwrap();
+        let old = dir.path().join("update-state-v1.json");
+        let sentinel = dir.path().join("cache/flag-icons-7.5.0/sub/keep.txt");
+        let hosts = dir.path().join("tunnel-hosts/hosts.json");
+        fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        fs::create_dir_all(hosts.parent().unwrap()).unwrap();
+        fs::write(&sentinel, b"unrelated").unwrap();
+        fs::write(&old, b"unrelated").unwrap();
+        fs::write(&hosts, b"[]").unwrap();
+        let svc = ControlService::open_with_vault(store, Arc::new(AuditVault::default())).unwrap();
+        eprintln!("after open, old exists={}", old.exists());
+        svc.clear_all_data(true).await.unwrap();
+        assert_eq!(
+            (sentinel.exists(), hosts.exists(), old.exists()),
+            (true, true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn receipt_limit_never_reopens_an_old_destructive_request() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let pending = audit_staged(&svc, &vault).await;
+        let request = |id: usize| v1::ClearAllDataRequest {
+            operation_id: Uuid::from_u128(id as u128).to_string(),
+            confirmed: true,
+            query_only: false,
+        };
+        let limit = ResetReceipts::MAX_COMPLETED;
+        {
+            let mut receipts = svc.clear_receipt.lock().await;
+            receipts
+                .completed
+                .extend((1..=limit).map(|id| Uuid::from_u128(id as u128)));
+            receipts.latest = Some(Uuid::from_u128(limit as u128));
+        }
+        assert!(svc.handle_clear(request(limit + 1)).await.is_err());
+        assert!(svc.handle_clear(request(1)).await.is_err());
+        assert!(svc.handle_clear(request(limit)).await.is_ok());
+        assert!(
+            vault
+                .get(pending, SecretRecord::AccessToken)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_retry_recovers_identity_ids_across_failed_vault_delete_and_restart() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let id = audit_staged(&svc, &vault).await;
+        vault.fail.store(true, Ordering::SeqCst);
+        assert!(svc.clear_all_data(true).await.is_err());
+        assert_eq!(svc.store.load().unwrap(), AppConfig::default());
+        let store = svc.store.clone();
+        drop(svc);
+        vault.fail.store(false, Ordering::SeqCst);
+        let reopened = ControlService::open_with_vault(store, vault.clone()).unwrap();
+        assert!(reopened.clear_all_data(false).await.is_err());
+        let additional = audit_staged(&reopened, &vault).await;
+        assert!(
+            vault
+                .get(id, SecretRecord::AccessToken)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        reopened.clear_all_data(true).await.unwrap();
+        for profile in [id, additional] {
+            assert!(
+                vault
+                    .get(profile, SecretRecord::AccessToken)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            clear_data::PendingClear::load(&reopened.profile_dir)
+                .unwrap()
+                .profiles
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn audit3_clear_replay_after_another_operation() {
+        let (_dir, vault, svc) = state_audit_fixture();
+        let cmd = |id: Uuid| {
+            request(
+                "clear",
+                control_request::Payload::ClearAllData(v1::ClearAllDataRequest {
+                    operation_id: id.to_string(),
+                    confirmed: true,
+                    query_only: false,
+                }),
+            )
+        };
+        let original = Uuid::new_v4();
+        assert!(svc.handle(cmd(original)).await.error.is_none());
+        let guard = svc.geo_downloads.read().await;
+        assert!(svc.handle(cmd(Uuid::new_v4())).await.error.is_some());
+        drop(guard);
+        let pending = audit_staged(&svc, &vault).await;
+        let _ = svc.handle(cmd(original)).await;
+        assert!(
+            vault
+                .get(pending, SecretRecord::AccessToken)
+                .await
+                .unwrap()
+                .is_some(),
+            "already successful reset replayed"
+        );
     }
 }

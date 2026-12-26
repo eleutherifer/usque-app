@@ -6,26 +6,42 @@ class VpnGateSettings {
     this.enabled = false,
     this.serverId = '',
     this.configSha256 = '',
+    this.country = '',
   });
   final bool enabled;
   final String serverId, configSha256;
+
+  /// Any working node of this country, chosen again for every connection.
+  /// Never set together with a pinned node.
+  final String country;
+
+  /// One node is pinned. Only a pinned node needs a prepared configuration.
   bool get hasSelection => serverId.isNotEmpty && configSha256.isNotEmpty;
-  VpnGateSettings copyWith({bool? enabled, VpnGateServer? server}) =>
-      VpnGateSettings(
-        enabled: enabled ?? this.enabled,
-        serverId: server?.id ?? serverId,
-        configSha256: server?.configSha256 ?? configSha256,
-      );
+  bool get configured => hasSelection || country.isNotEmpty;
+
+  /// A new [server] replaces the country, and a new [country] the server.
+  VpnGateSettings copyWith({
+    bool? enabled,
+    VpnGateServer? server,
+    String? country,
+  }) => VpnGateSettings(
+    enabled: enabled ?? this.enabled,
+    serverId: country != null ? '' : server?.id ?? serverId,
+    configSha256: country != null ? '' : server?.configSha256 ?? configSha256,
+    country: country ?? (server != null ? '' : this.country),
+  );
   factory VpnGateSettings.fromMap(Map<Object?, Object?> map) {
     final selection = map['selection'] is Map ? map['selection'] as Map : map;
     return VpnGateSettings(
       enabled: map['enabled'] == true,
       serverId: selection['server_id'] as String? ?? '',
       configSha256: selection['config_sha256'] as String? ?? '',
+      country: (map['country'] ?? map['country_code']) as String? ?? '',
     );
   }
   Map<String, Object?> toMap() => {
     'enabled': enabled,
+    if (country.isNotEmpty) 'country': country,
     'selection': hasSelection
         ? {'server_id': serverId, 'config_sha256': configSha256}
         : null,
@@ -35,9 +51,10 @@ class VpnGateSettings {
       other is VpnGateSettings &&
       enabled == other.enabled &&
       serverId == other.serverId &&
-      configSha256 == other.configSha256;
+      configSha256 == other.configSha256 &&
+      country == other.country;
   @override
-  int get hashCode => Object.hash(enabled, serverId, configSha256);
+  int get hashCode => Object.hash(enabled, serverId, configSha256, country);
 }
 
 class VpnGateServer {
@@ -130,13 +147,19 @@ class VpnGateServer {
 }
 
 class VpnGateCountry {
-  const VpnGateCountry({this.code, this.name, required this.count});
+  const VpnGateCountry({
+    this.code,
+    this.name,
+    required this.count,
+    this.verifiedCount = 0,
+  });
   final String? code, name;
-  final int count;
+  final int count, verifiedCount;
   factory VpnGateCountry.fromMap(Map<Object?, Object?> map) => VpnGateCountry(
     code: _text(map['country_code']),
     name: _text(map['country_name']),
     count: (map['server_count'] as num?)?.toInt() ?? 0,
+    verifiedCount: (map['verified_count'] as num?)?.toInt() ?? 0,
   );
 }
 
@@ -212,6 +235,7 @@ class VpnGateStatus {
 
 class VpnGateDirectory {
   const VpnGateDirectory({
+    this.regionIpv6Available = false,
     this.servers = const [],
     this.countries = const [],
     this.total = 0,
@@ -229,6 +253,7 @@ class VpnGateDirectory {
   });
   final List<VpnGateServer> servers;
   final List<VpnGateCountry> countries;
+  final bool regionIpv6Available;
   final int total, sourceCount;
   final DateTime? fetchedAt;
   final String? sourceUrl;
@@ -240,10 +265,13 @@ class VpnGateDirectory {
   final int favoriteCount;
   final DateTime? sourceFetchedAt;
   final VpnGateNodeProgress nodeProgress;
-  bool get refreshing =>
-      !const ['idle', 'complete', 'failed', 'cancelled'].contains(refreshStage);
+  // A refresh can be acknowledged while the worker is still idle.
+  bool get refreshFinished =>
+      const ['complete', 'failed', 'cancelled'].contains(refreshStage);
+  bool get refreshing => refreshStage != 'idle' && !refreshFinished;
   factory VpnGateDirectory.fromMap(Map<Object?, Object?> map) =>
       VpnGateDirectory(
+        regionIpv6Available: map['region_ipv6_available'] == true,
         favoriteCount: (map['favorite_count'] as num?)?.toInt() ?? 0,
         sourceFetchedAt: DateTime.tryParse(
           map['source_fetched_at'] as String? ?? '',

@@ -35,6 +35,7 @@ const Map<String, String> kUiWorkflowPt = <String, String>{
   'discard_changes_body': 'As edições não aplicadas serão perdidas.',
   'keep_editing': 'Continuar editando',
   'discard_changes': 'Descartar alterações',
+  'listener_port_conflict': '{protocol} já usa a porta {port} neste endereço.',
   'invalid_port': 'Insira uma porta de 1 a 65535.',
   'listener_exposure':
       'Os endereços do ouvinte permitem acesso pela rede local',
@@ -495,6 +496,23 @@ const Map<String, String> kChainPt = <String, String>{
   'file_busy': 'Um seletor de arquivos já está aberto.',
   'connected': 'Conectado',
   'connecting': 'Conectando',
+  'connecting_warp': 'Conectando ao WARP',
+  'connecting_node': 'Conectando ao nó proxy',
+  'configuring_network': 'Configurando a rede',
+  'reconnecting_warp': 'Reconectando ao WARP',
+  'reconnecting_node': 'Reconectando ao nó proxy',
+  'warp_failed': 'Falha ao conectar ao WARP',
+  'node_failed': 'Falha ao conectar ao nó proxy',
+  'node_error':
+      'A conexão ao WARP foi bem-sucedida, mas não foi possível conectar ao nó proxy. Verifique as configurações do nó ou escolha outro.',
+  'node_auth_error':
+      'A conexão ao WARP foi bem-sucedida, mas a autenticação no nó proxy falhou. Verifique as credenciais do nó.',
+  'node_certificate_error':
+      'A conexão ao WARP foi bem-sucedida, mas não foi possível verificar o certificado do nó proxy. Verifique as configurações do nó.',
+  'node_protocol_error':
+      'A conexão ao WARP foi bem-sucedida, mas a negociação com o nó proxy falhou. Verifique o protocolo e as configurações do nó.',
+  'unknown_chain_error':
+      'Não foi possível identificar a etapa que falhou. Execute o diagnóstico.',
   'error': 'Falha na conexão',
   'no_selection': 'Nenhuma configuração selecionada',
   'l4': 'Esta configuração precisa de UDP, que o L4 não suporta.',
@@ -518,6 +536,7 @@ const Map<String, String> kChainPt = <String, String>{
   'stale_revision': 'A configuração mudou. Atualize a lista e tente de novo.',
   'secure_storage_failed':
       'Não foi possível ler nem salvar a configuração criptografada.',
+  'invalid_syntax': 'Verifique o cabeçalho da seção ou use “chave = valor”.',
   'invalid_configuration':
       'A configuração é inválida ou contém opções não aceitas.',
   'looks_like_wireguard':

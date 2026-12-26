@@ -2,6 +2,22 @@
 const Map<String, String> kRuCatalog = <String, String>{
   'dns_doh_url': 'URL DoH',
   'dns_invalid_doh_url': 'Введите корректный HTTPS URL для DNS',
+  'zt_mesh_inbound': 'Разрешить входящие подключения WARP-to-WARP',
+  'zt_mesh_hint':
+      'Только стандартные диапазоны IP Mesh. После применения связь будет установлена заново.',
+  'zt_mesh_warning':
+      'Другие устройства организации смогут обращаться к службам этого устройства через Cloudflare по TCP, UDP и с помощью ping. Сначала проверьте межсетевой экран и правила организации.',
+  'zt_private_title': 'Частная сеть Zero Trust',
+  'zt_private_help':
+      'Для этого аккаунта укажите в каждой строке частную сеть CIDR или суффикс домена и IP частного DNS. Очистите для отключения. Запросы не повторяются через публичный DNS.',
+  'zt_private_requires':
+      'Требуются VPN, CONNECT-IP и Kill Switch. DNS и DNS прокси должны работать через туннель. Отключите цепной прокси.',
+  'zt_mesh_status':
+      'IP устройства · Доступность через Cloudflare Mesh не проверена',
+  'warp_exit_ip': 'Версия IP на выходе WARP',
+  'dual_stack': 'Двойной стек (IPv4 и IPv6)',
+  'warp_exit_ip_hint':
+      'Влияет только на выход WARP. Настройки конечной точки, прямые подключения и выход цепного прокси не меняются.',
   'warp_dns_type': 'DNS WARP',
   'warp_dns_bootstrap_optional': 'Необязательно',
   'warp_dns_plain': 'Обычный DNS',
@@ -10,6 +26,8 @@ const Map<String, String> kRuCatalog = <String, String>{
   'warp_dns_invalid_name': 'Введите имя сервера',
   'warp_dns_invalid_path': 'Введите допустимый путь',
   'warp_dns_invalid_bootstrap': 'Введите 1–8 IP-адресов',
+  'warp_dns_ipv4_required':
+      'В режиме «Только IPv4» для WARP нужен хотя бы один IPv4-адрес DNS.',
 
   'disable_quic': "Отключить QUIC",
   'disable_quic_managed': 'Автоматически управляется текущим подключением',
@@ -18,6 +36,8 @@ const Map<String, String> kRuCatalog = <String, String>{
   'disable_quic_unsupported':
       'Блокировка QUIC сейчас недоступна. Перезапустите Usque; если она всё ещё недоступна, проверьте обновления в Настройках.',
   'technical_details': 'Технические сведения',
+  'diag_skip_unobserved':
+      'В этом сеансе не удалось получить данные для проверки.',
   'diag_skip_disconnected': 'Подключитесь, чтобы выполнить эту проверку.',
   'diag_skip_disabled': 'Эта функция отключена.',
   'diag_skip_unsupported': 'Эта проверка недоступна на данном устройстве.',
@@ -39,6 +59,8 @@ const Map<String, String> kRuCatalog = <String, String>{
   'tray_connect_profile': 'Подключить текущий аккаунт',
   'tray_disconnect_profile': 'Отключить текущий аккаунт',
   'tray_disconnect_exit': 'Отключить и выйти',
+  'notice_session_ended':
+      'Usque потерял связь с фоновым процессом. Соединение прервано. Нажмите «Подключить», чтобы повторить попытку.',
   'notice_connection_interrupted':
       'Подключение прервано. Usque пытается его восстановить.',
   'notice_connection_failed':
@@ -361,7 +383,7 @@ const Map<String, String> kRuCatalog = <String, String>{
       'Проверяйте проблемы подключения, экспортируйте журналы и управляйте локальными данными.',
   'engine_status': 'Сведения о подключении',
   'version': 'Версия',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Локальные журналы',
   'export_diagnostics': 'Экспортировать диагностический пакет',
   'diagnostics_saved': 'Диагностический пакет сохранён в',
@@ -467,6 +489,8 @@ const Map<String, String> kRuCatalog = <String, String>{
   'diag_summary_passed': 'Успешно {count}',
   'diag_summary_warnings': 'Предупреждения {count}',
   'diag_summary_failed': 'Сбои {count}',
+  'diag_physical_inferred':
+      'Usque определил наличие сетевого пути по текущему подключению. Физический интерфейс напрямую не проверялся. Если связь работает, ничего делать не нужно.',
   'diag_summary_skipped': 'Пропущено {count}',
   'diag_check_results': 'Результаты проверок',
   'diag_check_results_empty': 'Запустите диагностику для проверки подключения.',
@@ -685,4 +709,62 @@ const Map<String, String> kRuCatalog = <String, String>{
       "Правила блокировки рекламы недоступны. Подключение и свои правила продолжают работать.",
   "routing_pending": "Загруженные правила применятся после переподключения.",
   'routing_current': "Текущее подключение",
+  'tunnelIntro':
+      "Откройте доступ к локальному сервису или частной сети через Cloudflare. При выходе из Usque доступ прекратится.",
+  'tunnelInstall': "Скачать подписанный коннектор",
+  'tunnelImport': "Импортировать подписанный коннектор",
+  'tunnelPath': "Путь к локальному пакету",
+  'tunnelMissing': "Коннектор не скачан",
+  'tunnelHost': "Новый хост",
+  'tunnelPrivate': "Частная сеть",
+  'tunnelPublic': "Общедоступный сайт",
+  'tunnelAccess': "Сайт с Cloudflare Access",
+  'tunnelManaged': "Создать выделенные ресурсы Cloudflare",
+  'tunnelExisting': "Использовать существующий туннель",
+  'tunnelRules': "Одно правило на строку · CIDR TCP/UDP порт или диапазон",
+  'tunnelOrigin': "Локальный IP и порт",
+  'tunnelTeam': "Название команды",
+  'tunnelEmails': "Разрешённые адреса электронной почты через запятую",
+  'tunnelEgress': "Подключение к Cloudflare",
+  'tunnelPhysical': "Физическая сеть · порт 7844",
+  'tunnelWarp': "Только через WARP",
+  'tunnelReview': "Проверить настройки доступа",
+  'tunnelConfirm':
+      "Будут доступны только одобренные локальные адреса. Пользователи с правом доступа смогут работать с этими сервисами.",
+  'tunnelWarnPublic':
+      "Любой пользователь Интернета сможет открыть сайт без входа в аккаунт.",
+  'tunnelWarnPrivate':
+      "У других устройств в вашей организации может быть доступ к этим портам. Проверьте политики Gateway.",
+  'tunnelWarnAccess':
+      "Доступ разрешён только для адресов из списка с действительными учётными данными Cloudflare Access.",
+  'tunnelCreate': "Создать облачные ресурсы",
+  'tunnelRemove': "Удалить облачные ресурсы",
+  'tunnelStopAll': "Закрыть весь доступ",
+  'tunnelVerifiedAbsent':
+      'Я проверил в Cloudflare, что указанный ресурс отсутствует. Удалить запись, если следующая проверка это подтвердит.',
+  'tunnelRemoveWarn':
+      "Удалить ресурсы Cloudflare, созданные для этого хоста? Если просто закрыть доступ, ресурсы сохранятся.",
+  'tunnelFailed': "Не удалось открыть доступ. Проверьте настройки и сеть.",
+  'tunnelInvalid': 'Проверьте обязательные поля и их формат.',
+  'tunnelSecret':
+      "Сохранено в системном хранилище учётных данных. Оставьте поле пустым для повторного использования.",
+  'tunnelTemporary': "Используется один раз и не сохраняется.",
+  'tunnelOnline': "Коннектор в сети",
+  'tunnelUnverified': "Внешний доступ не проверен",
+  'tunnelLocal': "Локальный сервис доступен",
+  'tunnelRunning': "Открытый доступ",
+  'tunnelStopped': "Остановлено",
+  'tunnelStart': "Открыть доступ",
+  'tunnelStop': "Закрыть доступ",
+  'tunnelPending': "Ожидание Cloudflare",
+  'tunnelRecovery': "Проверьте облачные ресурсы",
+  'tunnelExit':
+      "Чтобы доступ оставался открытым, оставьте Usque работать в системном трее.",
+  'tunnelAcknowledge': "Я понимаю, кто получит доступ к этому сервису.",
+  'tunnelOffline': "Сохранить без запуска",
+  'tunnelDelete': "Удалить хост",
+  'tunnelDeleteWarn': "Удалить хост и сохранённый токен с этого устройства?",
+  'tunnelAddress': 'Публичное имя хоста',
+  'tunnelName': 'Название',
+  'tunnelUnknown': "Недоступно в этой версии Usque",
 };

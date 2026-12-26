@@ -42,7 +42,32 @@ pub fn classify_reconfigure(previous: &Profile, next: &Profile) -> ReconfigureCl
         return ReconfigureClass::Reject;
     }
 
+    // A different country, source or access path needs a fresh authenticated B.
+    // A long-lived chain must never be hot-installed on the temporary route.
+    if previous.uses_ipv4_only_warp_exit() != next.uses_ipv4_only_warp_exit()
+        || previous.active_region() != next.active_region()
+    {
+        return ReconfigureClass::ColdReconnect;
+    }
+    // A direct helper is bound to its exact physical permissions and checks
+    // local control/relay ports against the listeners on every recovery.
+    if next.active_region().is_some_and(|r| r.direct)
+        && ((!previous.frontends.tunnel && next.frontends.tunnel)
+            || previous.proxy.socks5_listeners != next.proxy.socks5_listeners
+            || previous.proxy.http_listeners != next.proxy.http_listeners
+            || previous.frontends.socks5 != next.frontends.socks5
+            || previous.frontends.http != next.frontends.http)
+    {
+        return ReconfigureClass::ColdReconnect;
+    }
     let mut runtime_next = next.clone();
+    // A remembered, disabled selection has no effect on the live carrier.
+    if previous.active_region().is_none() {
+        runtime_next.exit_region.clone_from(&previous.exit_region);
+    }
+    // Chains have their own exit policy. Changing the saved WARP preference
+    // there takes effect when returning to a standalone WARP session.
+    runtime_next.warp_ipv4_only = previous.warp_ipv4_only;
     runtime_next.congestion_control = previous.congestion_control;
     runtime_next.disable_quic = previous.disable_quic;
     runtime_next.routing.ads_enabled = previous.routing.ads_enabled;
@@ -61,7 +86,8 @@ pub fn classify_reconfigure(previous: &Profile, next: &Profile) -> ReconfigureCl
     }
     let rules_changed = previous.routing.rules != next.routing.rules;
     if previous == &runtime_next {
-        return if previous.disable_quic != next.disable_quic
+        return if previous.warp_ipv4_only != next.warp_ipv4_only
+            || previous.disable_quic != next.disable_quic
             || previous.routing.ads_enabled != next.routing.ads_enabled
             || rules_changed
         {
@@ -69,6 +95,15 @@ pub fn classify_reconfigure(previous: &Profile, next: &Profile) -> ReconfigureCl
         } else {
             ReconfigureClass::PersistOnly
         };
+    }
+    // Admission is scoped to an authenticated mux and its address assignment.
+    // Never carry its authorization across a TUN detach or chain replacement.
+    if previous.mesh_inbound != next.mesh_inbound
+        || previous.mesh_inbound
+            && (previous.frontends.tunnel != next.frontends.tunnel
+                || previous.chain_enabled() != next.chain_enabled())
+    {
+        return ReconfigureClass::ColdReconnect;
     }
     if previous.vpn_gate != next.vpn_gate || previous.chain_exit != next.chain_exit {
         if !previous.chain_enabled() && next.chain_enabled() && previous.mtu != 1280 {
@@ -107,6 +142,7 @@ pub fn classify_reconfigure(previous: &Profile, next: &Profile) -> ReconfigureCl
         || rules_changed && previous.frontends.tunnel != next.frontends.tunnel
         || previous.geo_direct_countries != next.geo_direct_countries
         || previous.direct_dns != next.direct_dns
+        || previous.private_network != next.private_network
         || previous.warp_dns != next.warp_dns
         // Final proxy DNS is shared by TUN and local frontends for the session.
         || previous.chain_enabled() && previous.chain_exit.as_ref().is_some_and(|chain| chain.source.is_proxy())
@@ -184,6 +220,29 @@ mod tests {
 
     fn base() -> Profile {
         Profile::default()
+    }
+
+    #[test]
+    fn chain_has_its_own_exit_and_restores_warp_policy_on_disconnect() {
+        let mut chain = base();
+        chain.vpn_gate.enabled = true;
+        let mut saved = chain.clone();
+        saved.warp_ipv4_only = true;
+        assert!(!saved.uses_ipv4_only_warp_exit());
+        assert_eq!(
+            classify_reconfigure(&chain, &saved),
+            ReconfigureClass::HotTrafficPolicy
+        );
+        let mut warp = saved.clone();
+        warp.disable_chain();
+        assert_eq!(
+            classify_reconfigure(&saved, &warp),
+            ReconfigureClass::ColdReconnect
+        );
+        assert_eq!(
+            classify_reconfigure(&warp, &saved),
+            ReconfigureClass::ColdReconnect
+        );
     }
 
     #[test]

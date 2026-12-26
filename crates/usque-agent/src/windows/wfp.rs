@@ -31,7 +31,8 @@ use windows_sys::{
             FWP_MATCH_EQUAL, FWP_MATCH_FLAGS_ALL_SET, FWP_UINT8, FWP_UINT16, FWP_UINT32,
             FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
             FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID,
-            FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT,
+            FWPM_CONDITION_FLAGS, FWPM_CONDITION_IP_LOCAL_ADDRESS,
+            FWPM_CONDITION_IP_LOCAL_INTERFACE, FWPM_CONDITION_IP_LOCAL_PORT,
             FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
             FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
             FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
@@ -51,7 +52,14 @@ use windows_sys::{
 
 use crate::{journal::MutationReceipt, plan::ValidatedTunnelPlan};
 
+pub mod connection_policy;
+mod guard;
+mod inventory;
+pub(super) use inventory::persistent_policy;
+mod packet_policy;
 mod replacement;
+pub use guard::policy_present;
+pub(super) use packet_policy::{PacketPolicy, apply_packet_policy};
 pub use replacement::{
     acquire_replacement_control_permit, apply_replacement_guard, plan_replacement_guard,
     replacement_guard_present, restore_replacement_guard,
@@ -60,8 +68,11 @@ pub use replacement::{
 const PROVIDER_NAME: &str = "Usque Kill Switch";
 const PROVIDER_DESCRIPTION: &str =
     "Persistent fail-closed policy for the active Usque VPN operation";
-const SUBLAYER_WEIGHT: u16 = 0x7ffe;
 const ALLOW_WEIGHT: u8 = 15;
+// Exact interface/application permits precede DNS confinement, which in
+// turn precedes broad physical network exclusions.
+const PACKET_BLOCK_WEIGHT: u8 = 14;
+const BYPASS_WEIGHT: u8 = 13;
 const BLOCK_WEIGHT: u8 = 0;
 const MAX_FILTERS: usize = 256;
 // Stable identities make it possible for an elevated recovery executable to
@@ -89,8 +100,7 @@ pub fn apply_metadata(receipt: MutationReceipt) -> Result<MutationReceipt, WfpEr
     };
     let engine = WfpEngine::open()?;
     let transaction = WfpTransaction::begin(&engine)?;
-    add_provider(&engine, *provider_key)?;
-    add_sublayer(&engine, *provider_key, *sublayer_key)?;
+    ensure_metadata(&engine, *provider_key, *sublayer_key)?;
     transaction.commit()?;
     Ok(receipt)
 }
@@ -148,8 +158,7 @@ pub fn apply_kill_switch(
     let engine = WfpEngine::open()?;
     let application_id = ApplicationId::from_path(engine_path)?;
     let transaction = WfpTransaction::begin(&engine)?;
-    add_provider(&engine, *provider_key)?;
-    add_sublayer(&engine, *provider_key, *sublayer_key)?;
+    ensure_metadata(&engine, *provider_key, *sublayer_key)?;
 
     let mut ids = Vec::with_capacity(rules.len());
     for ((rule, filter_key), index) in rules.iter().zip(filter_keys.iter().copied()).zip(0_usize..)
@@ -181,41 +190,6 @@ pub fn restore_kill_switch(receipt: &MutationReceipt) -> Result<(), WfpError> {
         return Err(WfpError::ReceiptKind);
     };
     remove_resources(*provider_key, *sublayer_key, filter_keys.iter().copied())
-}
-
-/// Read-only startup verification. Do not recreate missing persistent policy
-/// while presenting an old transaction as a live tunnel.
-pub fn policy_present(receipt: &MutationReceipt, persistent: bool) -> Result<bool, WfpError> {
-    let MutationReceipt::KillSwitch {
-        provider_key,
-        sublayer_key,
-        filter_keys,
-        ..
-    } = receipt
-    else {
-        return Err(WfpError::ReceiptKind);
-    };
-    let engine = WfpEngine::open()?;
-    if filter_keys.is_empty() {
-        return Ok(false);
-    }
-    for key in filter_keys {
-        let mut filter = ptr::null_mut();
-        // SAFETY: engine and key are live and filter is writable output storage.
-        let status = unsafe { FwpmFilterGetByKey0(engine.0, &guid_from_uuid(*key), &mut filter) };
-        let filter = WfpFilterAllocation::new(filter);
-        if status == FWP_E_FILTER_NOT_FOUND as u32 {
-            return Ok(false);
-        }
-        check("FwpmFilterGetByKey0", status)?;
-        let Some(filter) = filter else {
-            return Ok(false);
-        };
-        if !filter.matches(*provider_key, *sublayer_key, persistent) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Removes the ordinary-operation namespace without consulting its journal.
@@ -280,6 +254,7 @@ fn remove_resources(
     let transaction = WfpTransaction::begin(&engine)?;
     let mut first_error = None;
     let filter_keys = filter_keys.into_iter().collect::<Vec<_>>();
+    guard::check_cleanup_ownership(&engine, provider_key, sublayer_key, &filter_keys)?;
     for key in filter_keys.into_iter().rev() {
         retain_delete_error(
             &mut first_error,
@@ -310,7 +285,12 @@ fn remove_resources(
     let commit_result = transaction.commit();
     match (first_error, commit_result) {
         (Some(error), _) => Err(error),
-        (None, result) => result,
+        (None, result) => {
+            result?;
+            // Also covers explicit administrative cleanup, which may have
+            // no journal at all. Never reuse the deletion transaction for proof.
+            guard::confirm_metadata_removed(&engine)
+        }
     }
 }
 
@@ -340,6 +320,7 @@ enum ConditionSpec {
     Loopback,
     InterfaceLuid(u64),
     ApplicationId,
+    LocalNetwork(IpNet),
     RemoteNetwork(IpNet),
     Protocol(u8),
     LocalPort(u16),
@@ -461,11 +442,13 @@ fn add_family_rules(
         .copied()
         .filter(|network| family_matches(family, network.addr()))
     {
-        rules.push(permit(
+        let mut bypass = permit(
             family,
             &format!("Bypass {exclusion}"),
             vec![ConditionSpec::RemoteNetwork(exclusion)],
-        ));
+        );
+        bypass.weight = BYPASS_WEIGHT;
+        rules.push(bypass);
     }
 
     add_link_control_rules(rules, family);
@@ -532,14 +515,7 @@ fn effective_exclusions(plan: &ValidatedTunnelPlan) -> Result<BTreeSet<IpNet>, W
         .copied()
         .collect::<BTreeSet<_>>();
     if plan.allow_lan {
-        for network in [
-            "10.0.0.0/8",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "169.254.0.0/16",
-            "fc00::/7",
-            "fe80::/10",
-        ] {
+        for network in usque_core::config::LAN_BYPASS_NETWORKS {
             output.insert(
                 network
                     .parse()
@@ -550,9 +526,37 @@ fn effective_exclusions(plan: &ValidatedTunnelPlan) -> Result<BTreeSet<IpNet>, W
     Ok(output)
 }
 
-fn add_provider(engine: &WfpEngine, provider_key: Uuid) -> Result<(), WfpError> {
+// All callers hold the same BFE write transaction through filter installation.
+// Automatic endpoints create the metadata before CommitTunnel. Reuse the
+// original selection even if another provider has since freed a higher slot.
+fn ensure_metadata(
+    engine: &WfpEngine,
+    provider_key: Uuid,
+    sublayer_key: Uuid,
+) -> Result<(), WfpError> {
+    let weight = match guard::provider_weight(engine, provider_key, sublayer_key)? {
+        Some(weight) => weight,
+        None => {
+            let weight = guard::free_weight(engine, sublayer_key)?;
+            add_provider(engine, provider_key, sublayer_key, weight)?;
+            weight
+        }
+    };
+    add_sublayer(engine, provider_key, sublayer_key, weight)
+}
+
+fn add_provider(
+    engine: &WfpEngine,
+    provider_key: Uuid,
+    sublayer_key: Uuid,
+    weight: u16,
+) -> Result<(), WfpError> {
     let mut name = wide(PROVIDER_NAME);
     let mut description = wide(PROVIDER_DESCRIPTION);
+    // BFE checks the owning service at startup. The Agent switches to
+    // automatic start before journaling any privileged network changes.
+    let mut service_name = wide(super::service_config::SERVICE_NAME);
+    let mut data = guard::weight_record(weight);
     let provider = FWPM_PROVIDER0 {
         providerKey: guid_from_uuid(provider_key),
         displayData: FWPM_DISPLAY_DATA0 {
@@ -560,18 +564,33 @@ fn add_provider(engine: &WfpEngine, provider_key: Uuid) -> Result<(), WfpError> 
             description: description.as_mut_ptr(),
         },
         flags: FWPM_PROVIDER_FLAG_PERSISTENT,
-        ..Default::default()
+        providerData: FWP_BYTE_BLOB {
+            size: data.len() as u32,
+            data: data.as_mut_ptr(),
+        },
+        serviceName: service_name.as_mut_ptr(),
     };
-    // SAFETY: all pointed-to strings remain alive for the synchronous call.
-    check_allow_existing("FwpmProviderAdd0", unsafe {
-        FwpmProviderAdd0(engine.0, &provider, ptr::null_mut())
+    // SAFETY: the strings and data remain alive for the synchronous call.
+    let status = unsafe { FwpmProviderAdd0(engine.0, &provider, ptr::null_mut()) };
+    check_metadata("FwpmProviderAdd0", status, || {
+        Ok(guard::provider_weight(engine, provider_key, sublayer_key)? == Some(weight))
     })
+}
+
+// Preferred weights are also the exact values for legacy, untagged providers.
+fn sublayer_weight(key: Uuid) -> u16 {
+    if key == crate::journal::REPLACEMENT_WFP_SUBLAYER_KEY {
+        0x7ffd
+    } else {
+        0x7ffe
+    }
 }
 
 fn add_sublayer(
     engine: &WfpEngine,
     provider_key: Uuid,
     sublayer_key: Uuid,
+    weight: u16,
 ) -> Result<(), WfpError> {
     let mut provider_guid = guid_from_uuid(provider_key);
     let mut name = wide(PROVIDER_NAME);
@@ -584,12 +603,13 @@ fn add_sublayer(
         },
         flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
         providerKey: &mut provider_guid,
-        weight: SUBLAYER_WEIGHT,
+        weight,
         ..Default::default()
     };
     // SAFETY: all pointed-to values remain alive for the synchronous call.
-    check_allow_existing("FwpmSubLayerAdd0", unsafe {
-        FwpmSubLayerAdd0(engine.0, &sublayer, ptr::null_mut())
+    let status = unsafe { FwpmSubLayerAdd0(engine.0, &sublayer, ptr::null_mut()) };
+    check_metadata("FwpmSubLayerAdd0", status, || {
+        guard::sublayer_present(engine, provider_key, sublayer_key, weight)
     })
 }
 
@@ -701,8 +721,7 @@ pub fn apply_session_guard(
     // this sublayer. Only the filters are removed on dynamic-session close.
     let metadata = WfpEngine::open()?;
     let transaction = WfpTransaction::begin(&metadata)?;
-    add_provider(&metadata, *provider_key)?;
-    add_sublayer(&metadata, *provider_key, *sublayer_key)?;
+    ensure_metadata(&metadata, *provider_key, *sublayer_key)?;
     transaction.commit()?;
     let engine = WfpEngine::open_dynamic()?;
     let app_id = ApplicationId::from_path(engine_path)?;
@@ -751,6 +770,7 @@ pub fn acquire_dynamic_permit(
     protocol: u8,
     interface_luid: u64,
     engine_path: &Path,
+    local: Option<SocketAddr>,
 ) -> Result<DynamicPermit, WfpError> {
     if interface_luid == 0 {
         return Err(WfpError::EmptyLuid);
@@ -758,7 +778,7 @@ pub fn acquire_dynamic_permit(
     if !engine_path.is_absolute() {
         return Err(WfpError::EnginePath);
     }
-    let rule = dynamic_direct_rule(remote, protocol, interface_luid)?;
+    let rule = dynamic_bound_rule(remote, protocol, interface_luid, local)?;
     let engine = WfpEngine::open_dynamic()?;
     let application_id = ApplicationId::from_path(engine_path)?;
     let filter_key = Uuid::new_v4();
@@ -776,6 +796,29 @@ pub fn acquire_dynamic_permit(
         engine,
         filter_keys: vec![filter_key],
     })
+}
+
+fn dynamic_bound_rule(
+    remote: SocketAddr,
+    protocol: u8,
+    interface_luid: u64,
+    local: Option<SocketAddr>,
+) -> Result<FilterRule, WfpError> {
+    let mut rule = dynamic_direct_rule(remote, protocol, interface_luid)?;
+    if let Some(local) = local {
+        if local.port() == 0
+            || local.is_ipv4() != remote.is_ipv4()
+            || local.ip().is_unspecified()
+            || local.ip().is_loopback()
+            || local.ip().is_multicast()
+        {
+            return Err(WfpError::UnsafeDynamicTarget);
+        }
+        rule.conditions
+            .push(ConditionSpec::LocalNetwork(host_network(local.ip())));
+        rule.conditions.push(ConditionSpec::LocalPort(local.port()));
+    }
+    Ok(rule)
 }
 
 fn dynamic_direct_rule(
@@ -872,14 +915,19 @@ impl CompiledConditions {
                     },
                 }
             }
-            ConditionSpec::RemoteNetwork(IpNet::V4(network)) => {
+            ConditionSpec::RemoteNetwork(IpNet::V4(network))
+            | ConditionSpec::LocalNetwork(IpNet::V4(network)) => {
                 self.v4.push(Box::new(FWP_V4_ADDR_AND_MASK {
                     addr: u32::from_be_bytes(network.addr().octets()),
                     mask: prefix_mask(network.prefix_len()),
                 }));
                 let value = self.v4.last_mut().expect("just pushed");
                 FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    fieldKey: if matches!(specification, ConditionSpec::LocalNetwork(_)) {
+                        FWPM_CONDITION_IP_LOCAL_ADDRESS
+                    } else {
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS
+                    },
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
                         r#type: FWP_V4_ADDR_MASK,
@@ -889,14 +937,19 @@ impl CompiledConditions {
                     },
                 }
             }
-            ConditionSpec::RemoteNetwork(IpNet::V6(network)) => {
+            ConditionSpec::RemoteNetwork(IpNet::V6(network))
+            | ConditionSpec::LocalNetwork(IpNet::V6(network)) => {
                 self.v6.push(Box::new(FWP_V6_ADDR_AND_MASK {
                     addr: network.addr().octets(),
                     prefixLength: network.prefix_len(),
                 }));
                 let value = self.v6.last_mut().expect("just pushed");
                 FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    fieldKey: if matches!(specification, ConditionSpec::LocalNetwork(_)) {
+                        FWPM_CONDITION_IP_LOCAL_ADDRESS
+                    } else {
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS
+                    },
                     matchType: FWP_MATCH_EQUAL,
                     conditionValue: FWP_CONDITION_VALUE0 {
                         r#type: FWP_V6_ADDR_MASK,
@@ -1052,9 +1105,13 @@ struct WfpTransaction<'a> {
 
 impl<'a> WfpTransaction<'a> {
     fn begin(engine: &'a WfpEngine) -> Result<Self, WfpError> {
+        Self::begin_with_flags(engine, 0)
+    }
+
+    fn begin_with_flags(engine: &'a WfpEngine, flags: u32) -> Result<Self, WfpError> {
         // SAFETY: engine is live.
         check("FwpmTransactionBegin0", unsafe {
-            FwpmTransactionBegin0(engine.0, 0)
+            FwpmTransactionBegin0(engine.0, flags)
         })?;
         Ok(Self {
             engine,
@@ -1084,38 +1141,6 @@ impl Drop for WfpTransaction<'_> {
 }
 
 struct ApplicationId(*mut FWP_BYTE_BLOB);
-
-struct WfpFilterAllocation(NonNull<FWPM_FILTER0>);
-
-impl WfpFilterAllocation {
-    fn new(filter: *mut FWPM_FILTER0) -> Option<Self> {
-        NonNull::new(filter).map(Self)
-    }
-
-    fn matches(&self, provider_key: Uuid, sublayer_key: Uuid, persistent: bool) -> bool {
-        // SAFETY: this guard is constructed only from the non-null allocation
-        // returned by FwpmFilterGetByKey0 and keeps it alive for this borrow.
-        let filter = unsafe { self.0.as_ref() };
-        let Some(actual_provider_key) = NonNull::new(filter.providerKey) else {
-            return false;
-        };
-        // SAFETY: providerKey is owned by the live filter allocation and is
-        // valid until this guard calls the matching FwpmFreeMemory0.
-        let actual_provider_key = unsafe { *actual_provider_key.as_ref() };
-        (filter.flags & FWPM_FILTER_FLAG_PERSISTENT != 0) == persistent
-            && uuid_from_guid(filter.subLayerKey) == sublayer_key
-            && uuid_from_guid(actual_provider_key) == provider_key
-    }
-}
-
-impl Drop for WfpFilterAllocation {
-    fn drop(&mut self) {
-        let mut allocation = self.0.as_ptr().cast::<c_void>();
-        // SAFETY: this guard uniquely owns a successful WFP lookup allocation
-        // and releases it exactly once with the documented deallocator.
-        unsafe { FwpmFreeMemory0(&mut allocation) };
-    }
-}
 
 impl ApplicationId {
     fn from_path(path: &Path) -> Result<Self, WfpError> {
@@ -1162,12 +1187,19 @@ fn check(operation: &'static str, code: u32) -> Result<(), WfpError> {
     }
 }
 
-fn check_allow_existing(operation: &'static str, code: u32) -> Result<(), WfpError> {
-    if code == 0 || code == FWP_E_ALREADY_EXISTS as u32 {
-        Ok(())
-    } else {
-        Err(WfpError::Windows { operation, code })
+fn check_metadata(
+    operation: &'static str,
+    code: u32,
+    verify: impl FnOnce() -> Result<bool, WfpError>,
+) -> Result<(), WfpError> {
+    if code != FWP_E_ALREADY_EXISTS as u32 {
+        check(operation, code)?;
     }
+    // A successful Add can still have been assigned a different weight.
+    if !verify()? {
+        return Err(WfpError::GuardMetadata);
+    }
+    Ok(())
 }
 
 fn retain_delete_error(
@@ -1213,6 +1245,10 @@ pub enum WfpError {
     FilterKeyCount { expected: usize, actual: usize },
     #[error("authenticated Engine path must be absolute")]
     EnginePath,
+    #[error("WFP protection metadata does not match the Agent")]
+    GuardMetadata,
+    #[error("removal of persistent WFP policy is not confirmed")]
+    RemovalPending,
     #[error("WFP did not return an application identifier")]
     MissingApplicationId,
     #[error("WFP did not return an engine handle")]
@@ -1231,6 +1267,10 @@ pub enum WfpError {
     ReplacementNotPresent,
     #[error("WFP returned an invalid filter enumeration")]
     FilterEnumeration,
+    #[error("application policy prerequisites could not be confirmed")]
+    ApplicationUnavailable,
+    #[error("the installed application policy does not match the requested scope")]
+    ApplicationMismatch,
 }
 
 #[cfg(test)]
@@ -1252,6 +1292,7 @@ mod tests {
             defer_network_configuration: false,
             automatic_endpoint_policy: None,
             preset_endpoint_policy: None,
+            region_helper: None,
             hostname_endpoint_policy: None,
             profile_id: Uuid::new_v4(),
             endpoint,
@@ -1404,6 +1445,36 @@ mod tests {
             "[2001:db8::2]:443".parse().unwrap(),
             6
         ));
+    }
+
+    #[test]
+    fn tunnel_permit_binds_both_peers_and_interface_for_each_family() {
+        for (local, remote) in [
+            ("192.168.10.3:51234", "198.41.192.167:7844"),
+            ("[fd53::12]:52010", "[2606:4700:a8::10]:7844"),
+        ] {
+            let local: SocketAddr = local.parse().unwrap();
+            let remote: SocketAddr = remote.parse().unwrap();
+            for protocol in [6, 17] {
+                let rule = dynamic_bound_rule(remote, protocol, 17, Some(local)).unwrap();
+                assert_eq!(
+                    rule.conditions,
+                    vec![
+                        ConditionSpec::ApplicationId,
+                        ConditionSpec::InterfaceLuid(17),
+                        ConditionSpec::RemoteNetwork(host_network(remote.ip())),
+                        ConditionSpec::RemotePort(remote.port()),
+                        ConditionSpec::Protocol(protocol),
+                        ConditionSpec::LocalNetwork(host_network(local.ip())),
+                        ConditionSpec::LocalPort(local.port())
+                    ]
+                );
+                assert!(
+                    dynamic_bound_rule(remote, protocol, 17, Some(SocketAddr::new(local.ip(), 0)))
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[test]

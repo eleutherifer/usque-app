@@ -72,6 +72,7 @@
 
 - **Performance** — a Rust MASQUE engine over HTTP/3 with automatic HTTP/2 fallback, batched UDP I/O and segmentation offload (Linux/Android GSO, Windows send offload), larger UDP send and receive buffers on Windows and Android, and selectable congestion control including BBRv2 and experimental BBRv3.
 - **VPN and local proxies** — system VPN (TUN), SOCKS5 and HTTP proxy share one WARP connection and can run together.
+- **[WARP exit region](docs/WARP_EXIT_REGION.md)** — Choose the country WARP exits in. Traffic stays on Cloudflare WARP: temporary servers (built-in IPv6, Proton VPN or VPN Gate) only set up the connection, then disconnect, so unlike a chain proxy no third party relays your traffic. Traffic starts once the connection is back on your network. Usque then checks the exit country and reconnects through another server if it differs. On **Home**, select the exit location to switch in a couple of taps, or use **Proxy** or a scene. You can also pick a temporary server manually and see its location at setup.
 - **Chain proxy** — leave WARP through OpenVPN, WireGuard, Proton VPN, VPN Gate, HTTP or SOCKS5.
 - **Routing and ad blocking** — DIRECT / REJECT / PROXY rules for domains and CIDRs, Ads rules and country-based direct routing.
 - **Encrypted DNS** — DoH or DoT for the WARP exit and for direct-rule queries.
@@ -145,7 +146,7 @@ flowchart LR
 
 ## Download
 
-Version **v0.4.0** enables system-wide VPN (TUN) on macOS, adds WARP endpoint subscriptions and `config.json` import/export, expands Android per-app VPN and searchable routing lists (up to 4,096 rules per kind), adds VPN Gate UDP nodes and tunnel-test sorting, and improves uplink throughput. For an installed version, follow its release notes and the documentation at its tag.
+**v0.4.1** — Choose a WARP exit region, browse Proton VPN servers by city, or let VPN Gate choose a server in your preferred country. Windows adds per-app routing. Back up your data and credentials before upgrading. Older versions cannot read the new settings.
 
 | Platform | Minimum system | Package |
 | --- | --- | --- |
@@ -167,6 +168,8 @@ Windows x64 requires a CPU supporting **x86-64-v2**; ARM64 Windows uses the nati
 - **Linux:** the first AppImage VPN setup installs a background service with administrator authorization, and credentials require an unlocked Secret Service keyring. The [Linux desktop guide](docs/LINUX_DESKTOP.md) covers GNOME/KDE, X11/Wayland, recovery and the tested coverage.
 - **Updates** require confirmation before downloading and use the platform installer; there is no unattended installation.
 - [Installation and removal](docs/INSTALLATION.md) covers upgrades, uninstall, recovery and Android developer verification; [Code signing](docs/CODE_SIGNING.md) lists the official identities.
+
+**[Usque for iOS](https://github.com/huangyebiaoke/usque-ios)** is a community port maintained independently by @huangyebiaoke. See that repository for build and signing instructions. You’ll need to sign the IPA yourself before installing it.
 
 ## Quick start
 
@@ -221,6 +224,7 @@ VPN/TUN (on Windows, Linux, Android, and macOS once its background service is in
 - **Desktop (Windows, Linux, macOS):** Windows provides a tray with a status badge and TUN/system-proxy switches, background notifications (for reconnects lasting over 5 seconds, connection errors, and recovery after an announced interruption), single-instance activation, start on boot, close-to-tray, remembered window geometry, and shortcuts (**Ctrl+1–4** for pages, **Ctrl+S** to apply changes, **F5** to refresh VPN Gate or diagnostics; see [tray and keyboard controls](docs/INSTALLATION.md#tray-and-keyboard-controls)). Linux supports GNOME/KDE/Cinnamon/DDE integration and a systemd background service; macOS preserves window geometry and uses the native menu bar.
 - **Android:** Quick Settings tile, launcher shortcuts, boot recovery and TV navigation.
 - **Android per-app proxy** applies to the whole app, across accounts. Choose **All apps use the VPN**, **Proxy only selected apps** (newly installed apps must be selected) or **Bypass selected apps** (the selected apps connect directly without Usque's DNS, Ads or routing rules; all other apps, including new ones, use the VPN). Each mode keeps its own app list. With Android **Block connections without VPN**, apps outside the VPN are blocked instead of bypassing the tunnel.
+- [Windows per-app proxy](docs/DESKTOP_PER_APP.md) lets you allow specific desktop programs to connect directly for the current VPN session. Unlisted programs stay in the tunnel. Direct access can expose your regular public IP even with Kill Switch on. A dual-stack CONNECT-IP tunnel, tunnel DNS, Kill Switch and active Windows route policies for both IP versions are required. Saving a list leaves routing unchanged.
 - **Everywhere:** twenty-one languages, with light and dark themes.
 
 ## Privacy and security
@@ -248,6 +252,10 @@ VPN/TUN (on Windows, Linux, Android, and macOS once its background service is in
 an organization identity for the MASQUE Internet tunnel and does not provide full
 Cloudflare One™ Client compatibility. iOS, store distribution and a public CLI
 are outside this release's scope.
+
+In Advanced network settings, Zero Trust accounts can opt into private CIDRs and per-domain DNS for outbound access. Incoming WARP-to-WARP connections are off by default. Enable them separately on each receiving device for the selected Zero Trust account.
+
+On desktop, Settings → [Cloudflare Tunnel](docs/CLOUDFLARE_TUNNEL.md) lets you share a private network or website. Before the first start, choose **Download signed connector** on that page. Sharing is off by default and stops when you quit.
 
 ### macOS
 
@@ -305,6 +313,7 @@ Start with the [Wiki](https://github.com/GeorgeXie2333/usque-app/wiki/Home) for 
 | Connect to Proton VPN through the WARP tunnel | [WireGuard over MASQUE tutorial](https://github.com/GeorgeXie2333/usque-app/wiki/Proton-VPN-over-MASQUE) |
 | Understand local quality checks | [Network Doctor](docs/network-doctor.md) |
 | Build and test changes safely | [Contributing](CONTRIBUTING.md) |
+| Use Codex or Claude Code on this repository | [Usque App developer skills](plugins/usque-app/README.md) |
 | Understand implementation and verification status | [Implementation](docs/IMPLEMENTATION.md) |
 | Maintain an official release | [Release process](docs/RELEASE.md) |
 

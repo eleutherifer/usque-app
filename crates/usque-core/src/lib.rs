@@ -5,12 +5,16 @@ pub mod diagnostics_contract_generated;
 pub mod endpoint_subscriptions;
 pub mod endpoints;
 pub mod exit_probe;
+pub mod exit_region;
 pub mod failure;
 pub mod geo_rules;
+pub use usque_http_body as http_body;
 pub mod identity;
 pub mod l4;
 pub mod linux_release;
 pub mod network_settings;
+pub mod panic_location;
+pub mod per_app;
 pub mod proton_vpn;
 pub mod reconfigure;
 pub mod recovery;
@@ -47,7 +51,7 @@ pub use endpoints::{
     AutomaticEndpointPolicy, EndpointPool, endpoint_connection_budget, endpoint_report_budget,
     endpoint_underlay_budget,
 };
-pub use exit_probe::{ExitInfo, GeoLocation, IpSbProbe, ProbeError};
+pub use exit_probe::{ExitInfo, GeoLocation, ProbeError};
 pub use failure::{
     FailureAction, FailureMetadata, FailureSeverity, TransportFailure, TransportFailureCode,
     TransportStage,
@@ -63,6 +67,11 @@ pub use identity::{
 pub use l4::{
     L4PerformanceSnapshot, L4QueueSnapshot, L4ReceiveInterval, L4ReceiveSnapshot, L4Snapshot,
     L4WaitSnapshot, NativeBuildInfo,
+};
+pub use per_app::{
+    MAX_PER_APP_ENTRIES, MAX_PER_APP_PATH_BYTES, MAX_PER_APP_SETTINGS_BYTES,
+    PER_APP_SCHEMA_VERSION, PerAppDraft, PerAppError, PerAppMode, PerAppPathStyle,
+    PerAppProxySettings, PerAppProxyStore, normalize_app_path,
 };
 pub use reconfigure::{ReconfigureClass, classify_reconfigure};
 pub use registration::{

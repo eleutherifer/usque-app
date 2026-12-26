@@ -7,6 +7,9 @@ param(
     # Optional scoped iteration; omission retains the complete documented gates.
     [ValidatePattern('^usque-[a-z0-9-]+$')]
     [string]$Package,
+    # Run one ignored library test by its exact name, reusing the workspace test build.
+    [ValidatePattern('^[a-z0-9_]+(::[a-z0-9_]+)+$')]
+    [string]$IgnoredTest,
     # Matched release A/B measurement; shipped builds retain the default feature.
     [switch]$DisableWireGuard
 )
@@ -15,6 +18,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 if ($DisableWireGuard -and $CargoAction -ne "build") {
     throw "DisableWireGuard is only supported for compile-only release builds."
+}
+if ($IgnoredTest -and ($CargoAction -ne "test" -or $Package)) {
+    throw "IgnoredTest needs CargoAction test and no Package."
 }
 
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -211,8 +217,18 @@ if ($Variant -eq "x64-v2") {
     }
 }
 
+$targetToolchain = "CMAKE_TOOLCHAIN_FILE_$($platform.RustTarget)"
+$previousToolchain = [Environment]::GetEnvironmentVariable($targetToolchain)
 Push-Location $repositoryRoot
 try {
+    # The service validator and the staged, standalone uninstaller must also run
+    # before a GUI is installed or after its directory has gone. Match CMake's
+    # native libraries to the explicit Rust target, leaving host tools alone.
+    if ($CargoAction -eq "build") {
+        $env:RUSTFLAGS = "$env:RUSTFLAGS -C target-feature=+crt-static".Trim()
+        $toolchain = Join-Path $PSScriptRoot "windows_static_crt.cmake"
+        [Environment]::SetEnvironmentVariable($targetToolchain, $toolchain.Replace('\', '/'))
+    }
     $cargoArguments = switch ($CargoAction) {
         "build" {
             @(
@@ -247,12 +263,35 @@ try {
     if ($DisableWireGuard) {
         $cargoArguments += "--no-default-features"
     }
-    & cargo @cargoArguments
+    if ($IgnoredTest) {
+        $cargoArguments = @(
+            "test", "--locked", "--workspace", "--lib", $IgnoredTest,
+            "--", "--ignored", "--exact", "--color=never"
+        )
+        & cargo @cargoArguments | Tee-Object -Variable cargoOutput
+    }
+    else {
+        & cargo @cargoArguments
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Windows Cargo $CargoAction failed with exit code $LASTEXITCODE."
     }
+    # Cargo also succeeds when the name matches nothing.
+    if ($IgnoredTest -and $cargoOutput -notcontains "test $IgnoredTest ... ok") {
+        throw "The requested test did not run: $IgnoredTest"
+    }
 }
 finally {
+    if ($CargoAction -eq "build") {
+        # PowerShell binds $null to an empty .NET string. An empty toolchain
+        # still disables cmake-rs compiler selection on subsequent invocations.
+        if ($null -eq $previousToolchain) {
+            [Environment]::SetEnvironmentVariable($targetToolchain, [System.Management.Automation.Language.NullString]::Value)
+        }
+        else {
+            [Environment]::SetEnvironmentVariable($targetToolchain, $previousToolchain)
+        }
+    }
     $env:RUSTFLAGS = $previousRustFlags
     $env:RC_PATH = $previousRcPath
     Pop-Location

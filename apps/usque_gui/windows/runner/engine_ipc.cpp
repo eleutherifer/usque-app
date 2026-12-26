@@ -12,6 +12,9 @@ namespace {
 
 constexpr size_t kMaximumFrameBytes = 4 * 1024 * 1024;
 constexpr uint32_t kMaximumReadyTimeoutMs = 60 * 1000;
+// Matches the Linux bridge's upper bound for one request.
+constexpr uint32_t kMaximumExchangeTimeoutMs = 30 * 60 * 1000;
+constexpr uint32_t kControlConnectTimeoutMs = 750;
 constexpr auto kMissingPipeRetryDelay = std::chrono::milliseconds(50);
 constexpr auto kPipeWaitSlice = std::chrono::milliseconds(250);
 constexpr std::string_view kPipePrefix =
@@ -56,34 +59,69 @@ std::string WindowsError(const char* operation) {
          std::to_string(::GetLastError());
 }
 
-bool WriteAll(HANDLE pipe, const uint8_t* data, size_t length,
-              std::string* error) {
-  size_t offset = 0;
-  while (offset < length) {
-    const DWORD chunk = static_cast<DWORD>(std::min<size_t>(
-        length - offset, std::numeric_limits<DWORD>::max()));
-    DWORD written = 0;
-    if (!::WriteFile(pipe, data + offset, chunk, &written, nullptr) ||
-        written == 0) {
-      *error = WindowsError("WriteFile");
-      return false;
-    }
-    offset += written;
-  }
-  return true;
+DWORD RemainingMilliseconds(std::chrono::steady_clock::time_point deadline) {
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= deadline) return 0;
+  const auto remaining =
+      std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+  return static_cast<DWORD>(std::min<int64_t>(remaining, INFINITE - 1));
 }
 
-bool ReadAll(HANDLE pipe, uint8_t* data, size_t length, std::string* error) {
+// Transfers all bytes with overlapped I/O. Every pending operation is drained
+// before its buffer or OVERLAPPED leaves scope, including after cancellation.
+bool TransferBeforeDeadline(HANDLE pipe, bool write, uint8_t* data,
+                            size_t length,
+                            std::chrono::steady_clock::time_point deadline,
+                            EngineIpcResult* result) {
+  const char* operation_name = write ? "WriteFile" : "ReadFile";
+  OwnedHandle completed(::CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (completed.get() == nullptr) {
+    result->error = WindowsError("CreateEventW");
+    return false;
+  }
   size_t offset = 0;
   while (offset < length) {
+    OVERLAPPED operation{};
+    operation.hEvent = completed.get();
+    ::ResetEvent(operation.hEvent);
     const DWORD chunk = static_cast<DWORD>(std::min<size_t>(
         length - offset, std::numeric_limits<DWORD>::max()));
-    DWORD read = 0;
-    if (!::ReadFile(pipe, data + offset, chunk, &read, nullptr) || read == 0) {
-      *error = WindowsError("ReadFile");
+    const BOOL started =
+        write ? ::WriteFile(pipe, data + offset, chunk, nullptr, &operation)
+              : ::ReadFile(pipe, data + offset, chunk, nullptr, &operation);
+    if (!started && ::GetLastError() != ERROR_IO_PENDING) {
+      result->error = WindowsError(operation_name);
       return false;
     }
-    offset += read;
+    DWORD transferred = 0;
+    if (!started) {
+      const DWORD ready = ::WaitForSingleObject(
+          operation.hEvent, RemainingMilliseconds(deadline));
+      if (ready != WAIT_OBJECT_0) {
+        const DWORD wait_error = ::GetLastError();
+        // Even ERROR_NOT_FOUND can mean completion won the cancellation race.
+        ::CancelIoEx(pipe, &operation);
+        ::GetOverlappedResult(pipe, &operation, &transferred, TRUE);
+        if (ready == WAIT_TIMEOUT) {
+          result->timed_out = true;
+          result->error =
+              "Usque Engine did not finish the request before its deadline";
+        } else {
+          result->error = "WaitForSingleObject failed with Win32 error " +
+                          std::to_string(wait_error);
+        }
+        return false;
+      }
+    }
+    if (!::GetOverlappedResult(pipe, &operation, &transferred, FALSE)) {
+      result->error = WindowsError("GetOverlappedResult");
+      return false;
+    }
+    if (transferred == 0) {
+      result->error = std::string(operation_name) + " reached EOF";
+      return false;
+    }
+    offset += transferred;
   }
   return true;
 }
@@ -157,6 +195,64 @@ bool IsControlPipeName(const std::string& pipe_name) {
          pipe_name.compare(0, kPipePrefix.size(), kPipePrefix) == 0;
 }
 
+// Another client can claim an instance after WaitNamedPipeW succeeds.
+// Acquire the control handle under the same overall deadline.
+// Once a handle has been acquired, the caller sends the frame at most once.
+std::string WaitForControlPipe(const std::wstring& pipe_name_wide,
+                               uint32_t timeout_ms, HANDLE* client) {
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  DWORD last_error = ERROR_FILE_NOT_FOUND;
+  while (true) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return "Usque Engine Named Pipe did not become ready before timeout "
+             "(last Win32 error " +
+             std::to_string(last_error) + ")";
+    }
+    const auto remaining =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const auto wait_slice = std::min(remaining, kPipeWaitSlice);
+    const DWORD wait_ms = static_cast<DWORD>(
+        std::max<int64_t>(1, static_cast<int64_t>(wait_slice.count())));
+    if (::WaitNamedPipeW(pipe_name_wide.c_str(), wait_ms)) {
+      if (client == nullptr) return {};
+      *client = ::CreateFileW(pipe_name_wide.c_str(),
+                              GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                              nullptr);
+      if (*client != INVALID_HANDLE_VALUE) return {};
+      last_error = ::GetLastError();
+      if (last_error != ERROR_PIPE_BUSY) {
+        return "CreateFileW failed with Win32 error " +
+               std::to_string(last_error);
+      }
+      // Another client claimed the instance. Wait for the next one.
+      std::this_thread::yield();
+      continue;
+    }
+
+    last_error = ::GetLastError();
+    if (!IsRecoverablePipeError(last_error)) {
+      return "WaitNamedPipeW failed with Win32 error " +
+             std::to_string(last_error);
+    }
+    // WaitNamedPipeW does not consume its timeout when no pipe instance exists.
+    // Keep this bounded sleep to avoid a CPU spin during Engine cold start.
+    if (last_error != ERROR_SEM_TIMEOUT) {
+      const auto after_wait = std::chrono::steady_clock::now();
+      if (after_wait < deadline) {
+        const auto remaining_sleep =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                  after_wait);
+        std::this_thread::sleep_for(
+            std::min(kMissingPipeRetryDelay, remaining_sleep));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 EngineEventCancellation::EngineEventCancellation()
@@ -193,50 +289,19 @@ std::string WaitForEnginePipe(const std::string& pipe_name,
     return "Named Pipe name is not valid UTF-8";
   }
 
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(timeout_ms);
-  DWORD last_error = ERROR_FILE_NOT_FOUND;
-  while (true) {
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return "Usque Engine Named Pipe did not become ready before timeout "
-             "(last Win32 error " +
-             std::to_string(last_error) + ")";
-    }
-    const auto remaining =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    const auto wait_slice = std::min(remaining, kPipeWaitSlice);
-    const DWORD wait_ms = static_cast<DWORD>(
-        std::max<int64_t>(1, static_cast<int64_t>(wait_slice.count())));
-    if (::WaitNamedPipeW(pipe_name_wide.c_str(), wait_ms)) {
-      return {};
-    }
-
-    last_error = ::GetLastError();
-    if (!IsRecoverablePipeError(last_error)) {
-      return "WaitNamedPipeW failed with Win32 error " +
-             std::to_string(last_error);
-    }
-    // WaitNamedPipeW does not consume its timeout when no pipe instance exists.
-    // Keep this bounded sleep to avoid a CPU spin during Engine cold start.
-    if (last_error != ERROR_SEM_TIMEOUT) {
-      const auto after_wait = std::chrono::steady_clock::now();
-      if (after_wait < deadline) {
-        const auto remaining_sleep =
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                                  after_wait);
-        std::this_thread::sleep_for(
-            std::min(kMissingPipeRetryDelay, remaining_sleep));
-      }
-    }
-  }
+  return WaitForControlPipe(pipe_name_wide, timeout_ms, nullptr);
 }
 
 EngineIpcResult ExchangeEngineFrame(const std::string& pipe_name,
-                                    const std::vector<uint8_t>& request) {
+                                    const std::vector<uint8_t>& request,
+                                    uint32_t timeout_ms) {
   EngineIpcResult result;
   if (!IsControlPipeName(pipe_name)) {
     result.error = "Named Pipe name is outside the Usque namespace";
+    return result;
+  }
+  if (timeout_ms == 0 || timeout_ms > kMaximumExchangeTimeoutMs) {
+    result.error = "Named Pipe request timeout is invalid";
     return result;
   }
   if (request.size() < 4 || request.size() > kMaximumFrameBytes + 4 ||
@@ -250,28 +315,28 @@ EngineIpcResult ExchangeEngineFrame(const std::string& pipe_name,
     result.error = "Named Pipe name is not valid UTF-8";
     return result;
   }
-  result.error = WaitForEnginePipe(pipe_name, 750);
-  if (!result.error.empty()) {
-    return result;
-  }
-  OwnedHandle pipe(::CreateFileW(pipe_name_wide.c_str(),
-                                 GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (pipe.get() == INVALID_HANDLE_VALUE) {
-    result.error = WindowsError("CreateFileW");
-    return result;
-  }
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(timeout_ms);
+  HANDLE client = INVALID_HANDLE_VALUE;
+  result.error = WaitForControlPipe(
+      pipe_name_wide, std::min(kControlConnectTimeoutMs, timeout_ms), &client);
+  if (!result.error.empty()) return result;
+  OwnedHandle pipe(client);
   DWORD mode = PIPE_READMODE_BYTE;
   if (!::SetNamedPipeHandleState(pipe.get(), &mode, nullptr, nullptr)) {
     result.error = WindowsError("SetNamedPipeHandleState");
     return result;
   }
-  if (!WriteAll(pipe.get(), request.data(), request.size(), &result.error)) {
+  // WriteFile only reads the buffer; avoid another copy of request bytes.
+  if (!TransferBeforeDeadline(pipe.get(), true,
+                              const_cast<uint8_t*>(request.data()),
+                              request.size(), deadline, &result)) {
     return result;
   }
 
   result.response.resize(4);
-  if (!ReadAll(pipe.get(), result.response.data(), 4, &result.error)) {
+  if (!TransferBeforeDeadline(pipe.get(), false, result.response.data(), 4,
+                              deadline, &result)) {
     result.response.clear();
     return result;
   }
@@ -282,8 +347,8 @@ EngineIpcResult ExchangeEngineFrame(const std::string& pipe_name,
     return result;
   }
   result.response.resize(static_cast<size_t>(payload_length) + 4);
-  if (!ReadAll(pipe.get(), result.response.data() + 4, payload_length,
-               &result.error)) {
+  if (!TransferBeforeDeadline(pipe.get(), false, result.response.data() + 4,
+                              payload_length, deadline, &result)) {
     result.response.clear();
   }
   return result;

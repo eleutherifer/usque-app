@@ -9,6 +9,7 @@ import '../models/app_models.dart';
 import '../services/engine_client.dart';
 import '../state/app_controller.dart';
 import 'common.dart';
+import 'form_reveal.dart';
 import 'identity_import_editor.dart';
 import 'tv_text_input.dart';
 import 'usque_dialog.dart';
@@ -50,6 +51,7 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
   String? _nameError;
   String? _licenseError;
   String? _operationError;
+  bool _useP384 = false;
   bool _showLicense = false;
   bool _submitting = false;
 
@@ -139,6 +141,7 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
     }
     setState(() {
       _method = value;
+      _useP384 = false;
       _licenseError = null;
       _operationError = null;
     });
@@ -191,6 +194,7 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
         ? await widget.controller.provisionProfileIdentity(
             widget.profile!,
             method: _method,
+            useP384: _useP384,
             licenseKey: licenseKey,
             teamName: teamName,
             callbackUri: callbackUri,
@@ -199,6 +203,7 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
         : await widget.controller.createProfileWithIdentity(
             name,
             method: _method,
+            useP384: _useP384,
             licenseKey: licenseKey,
             teamName: teamName,
             callbackUri: callbackUri,
@@ -353,6 +358,15 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
             zeroTrustRepair: _isZeroTrustRepair,
             onChanged: _changeMethod,
           ),
+        if (!_methodBlocked &&
+            widget.controller.supportsP384 &&
+            _method != IdentityProvisioningMethod.importConfig)
+          DeviceKeyChoice(
+            strings: _strings,
+            enabled: !_submitting,
+            value: _useP384,
+            onChanged: (v) => setState(() => _useP384 = v),
+          ),
         if (_isZeroTrustRepair &&
             _method == IdentityProvisioningMethod.zeroTrust &&
             _importAvailable)
@@ -376,29 +390,44 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
         if (_method ==
             IdentityProvisioningMethod.registerWithLicense) ...<Widget>[
           const SizedBox(height: 10),
-          tvTextField(
-            controller: _licenseController,
-            focusNode: _licenseFocusNode,
-            autofocus: true,
-            obscureText: !_showLicense,
-            enableSuggestions: false,
-            autocorrect: false,
-            textInputAction: TextInputAction.done,
-            decoration: InputDecoration(
-              labelText: _strings.get('warp_license_key'),
-              errorText: _licenseError,
-              suffixIcon: IconButton(
-                tooltip: _strings.get(
-                  _showLicense ? 'hide_license' : 'show_license',
+          Padding(
+            padding: const EdgeInsetsDirectional.only(
+              end: 12,
+              top: 6,
+              bottom: 6,
+            ),
+            child: FormReveal(
+              error: _licenseError,
+              child: tvTextField(
+                controller: _licenseController,
+                focusNode: _licenseFocusNode,
+                autofocus: true,
+                obscureText: !_showLicense,
+                enableSuggestions: false,
+                autocorrect: false,
+                textInputAction: TextInputAction.done,
+                decoration: InputDecoration(
+                  labelText: _strings.get('warp_license_key'),
+                  errorText: _licenseError,
+                  suffixIcon: IconButton(
+                    tooltip: _strings.get(
+                      _showLicense ? 'hide_license' : 'show_license',
+                    ),
+                    onPressed: () =>
+                        setState(() => _showLicense = !_showLicense),
+                    icon: Icon(
+                      _showLicense ? LucideIcons.eyeOff : LucideIcons.eye,
+                    ),
+                  ),
                 ),
-                onPressed: () => setState(() => _showLicense = !_showLicense),
-                icon: Icon(_showLicense ? LucideIcons.eyeOff : LucideIcons.eye),
+                onChanged: (_) {
+                  if (_licenseError != null) {
+                    setState(() => _licenseError = null);
+                  }
+                },
+                onSubmitted: (_) => _submit(),
               ),
             ),
-            onChanged: (_) {
-              if (_licenseError != null) setState(() => _licenseError = null);
-            },
-            onSubmitted: (_) => _submit(),
           ),
         ],
         if (_method == IdentityProvisioningMethod.zeroTrust &&
@@ -433,12 +462,15 @@ class _ProfileIdentityDialogState extends State<_ProfileIdentityDialog> {
           spacing: 0,
           child: _operationError == null
               ? null
-              : Padding(
-                  padding: const EdgeInsets.only(top: 12),
-                  child: WarningBanner(
-                    title: _strings.get('identity_setup_failed'),
-                    message: _operationError!,
-                    danger: true,
+              : FormReveal(
+                  error: _operationError,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: WarningBanner(
+                      title: _strings.get('identity_setup_failed'),
+                      message: _operationError!,
+                      danger: true,
+                    ),
                   ),
                 ),
         ),

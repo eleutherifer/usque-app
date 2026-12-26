@@ -71,6 +71,7 @@
 
 - **效能** — Rust 編寫的 MASQUE 引擎，基於 HTTP/3 並自動回退到 HTTP/2；支援 Android/Linux 批次收發與 UDP 分段卸載（Linux/Android GSO、Windows 傳送卸載），Windows 與 Android 申請更大的 UDP 收發緩衝，擁塞控制可選 BBRv2 和實驗性 BBRv3。
 - **VPN 與本機代理** — 系統 VPN（虛擬網卡）、SOCKS5 和 HTTP 代理共用一條 WARP 連線，可以同時使用。
+- **[WARP 出口地區](docs/WARP_EXIT_REGION.md)** — 選擇 WARP 的出口國家。流量始終直連 Cloudflare WARP：輔助節點（內建 IPv6、Proton VPN 或 VPN Gate）只用於建立連線，隨後中斷；與鏈式代理不同，沒有第三方節點轉送你的流量。連線遷回你的網路後即開始承載流量，隨後驗證出口國家，不符時自動切換到其他輔助節點並重新連線。在**首頁**點選出口位置即可快速切換，也可在**代理**或場景中設定。也可手動指定輔助節點，查看建立連線時測得的節點地區。
 - **鏈式代理** — 在 WARP 之後經 OpenVPN、WireGuard、Proton VPN、VPN Gate、HTTP 或 SOCKS5 出口存取網路。
 - **分流與廣告攔截** — 針對網域名稱和 CIDR 的 DIRECT／REJECT／PROXY 規則、Ads 廣告攔截和依國家直連。
 - **加密 DNS** — WARP 出口和直連規則的網域名稱查詢都可以使用 DoH 或 DoT。
@@ -144,7 +145,7 @@ flowchart LR
 
 ## 下載
 
-**v0.4.0** 在 macOS 開放系統層級 VPN（TUN），新增 WARP 端點訂閱與 `config.json` 匯入匯出，擴充 Android 個別應用程式 VPN 與可搜尋的自訂分流清單（每類最多 4,096 條），新增 VPN Gate UDP 節點與隧道測試排序，並提升上行吞吐效能。安裝的版本請以對應的發行說明和版本標籤下的文件為準。
+**v0.4.1** — 支援選擇 WARP 出口地區、依城市瀏覽 Proton VPN 節點，並讓 VPN Gate 在指定國家自動選擇節點。Windows 新增個別應用程式直連。升級前請備份資料及認證資訊，舊版無法讀取新版設定。
 
 | 平台 | 最低系統 | 安裝套件 |
 | --- | --- | --- |
@@ -166,6 +167,8 @@ Windows x64 需要支援 **x86-64-v2** 的 CPU；ARM64 Windows 使用原生 ARM6
 - **Linux：** AppImage 首次使用 VPN 時需要管理員授權安裝背景服務；認證資料依賴已解鎖的 Secret Service 鑰匙串。[Linux 桌面指南](docs/LINUX_DESKTOP.md) 說明 GNOME/KDE、X11/Wayland、復原流程與已測試範圍。
 - **更新**下載需要使用者確認，安裝透過平台安裝程式完成，不會未經確認自動安裝。
 - 升級、解除安裝、復原及 Android 開發者驗證說明請參閱[安裝指南](docs/INSTALLATION.md)，官方簽署身分請參閱[程式碼簽署策略](docs/CODE_SIGNING.md)。
+
+**[Usque iOS 版](https://github.com/huangyebiaoke/usque-ios)** 由社群成員 @huangyebiaoke 獨立維護。建置及簽署說明請參閱該儲存庫。安裝前須自行簽署 IPA 檔案。
 
 ## 快速上手
 
@@ -220,6 +223,7 @@ Windows、Linux、Android（以及安裝背景服務後的 macOS）預設開啟 
 - **桌面端（Windows、Linux、macOS）：** Windows 系統匣提供狀態標記以及虛擬網卡與系統代理開關；視窗在背景時，如果重新連線超過 5 秒、連線出錯或中斷後恢復，都會彈出系統通知；同時支援單一執行個體、開機啟動、關閉視窗最小化到系統匣、記住視窗位置及快捷鍵（**Ctrl+1～4** 切換頁面，**Ctrl+S** 套用變更，**F5** 重新整理 VPN Gate 或診斷，詳見[系統匣與快捷鍵操作](docs/INSTALLATION.md#tray-and-keyboard-controls)）。Linux 支援 GNOME/KDE/Cinnamon/DDE 桌面整合與 systemd 背景服務；macOS 會保留視窗位置與尺寸並整合系統選單列。
 - **Android：** 快速設定圖塊、啟動器捷徑、開機恢復和電視遙控器導覽。
 - **Android 個別應用程式代理** 對所有帳戶生效。可選擇 **所有應用程式皆使用 VPN**、**僅代理所選應用程式**（新安裝的應用程式需要手動勾選）或 **略過所選應用程式**（所選應用程式直接連線，不經過 Usque 的 DNS、廣告封鎖與分流規則；其他應用程式包括新安裝的都使用 VPN）。兩種模式各自保存應用程式清單。如果同時啟用了系統的「封鎖未使用 VPN 的連線」，不使用 VPN 的應用程式將無法連線至網路。
+- [Windows 個別應用程式代理](docs/DESKTOP_PER_APP.md)可在本次 VPN 連線期間允許指定的桌面程式直接連線。未列出的程式仍會使用通道。即使開啟 Kill Switch，直接連線也可能讓網站看到原本的公用 IP 位址。需要雙棧 CONNECT-IP 通道、通道 DNS 和 Kill Switch，且 Windows 已為 IPv4 和 IPv6 啟用路由原則。只儲存清單不會改變流量走向。
 - **全平台：** 提供 21 種語言，以及淺色、深色主題。應用程式內可選擇「繁體中文（香港）」或「繁體中文（台灣）」，分別使用當地用語；本 README 使用通用繁體中文。
 
 ## 隱私與安全
@@ -245,7 +249,11 @@ Windows、Linux、Android（以及安裝背景服務後的 macOS）預設開啟 
 
 [Zero Trust 註冊](docs/ZERO_TRUST_EXPERIMENTAL.md)仍屬實驗性功能：可以用組織身分建立 MASQUE 公開網際網路通道，
 但不提供完整的 Cloudflare One™ Client 功能。
-目前也不提供 iOS 版本、應用程式商店分發或公開命令列工具。
+主儲存庫目前不發布 iOS 版，也不透過應用程式商店散布或提供公開命令列工具。
+
+Zero Trust 帳號可在進階網路設定中啟用私人 CIDR 和依網域分流的 DNS，主動存取遠端資源。WARP-to-WARP 連入預設關閉，可在每台接收裝置上為目前帳號單獨啟用。
+
+桌面版可在設定 → [Cloudflare Tunnel](docs/CLOUDFLARE_TUNNEL.md) 中分享私人網路或網站。首次啟動分享前，請先在該頁面下載已簽署的連接器。分享預設關閉，結束程式時停止。
 
 ### macOS
 
@@ -303,6 +311,7 @@ Zero Trust 端點初始使用註冊位址。在進階網路設定中選擇 **編
 | 透過 WARP 隧道連線 Proton VPN | [WireGuard over MASQUE 教學（簡體中文）](https://github.com/GeorgeXie2333/usque-app/wiki/Proton-VPN-over-MASQUE-zh-CN) |
 | 本機網路品質檢查 | [Network Doctor](docs/network-doctor.md) |
 | 安全地建置和測試改動 | [貢獻指南](CONTRIBUTING.md) |
+| 使用 Codex 或 Claude Code 參與開發 | [Usque App 開發技能](plugins/usque-app/README.md) |
 | 實作與驗證狀態 | [實作進度](docs/IMPLEMENTATION.md) |
 | 維護正式發佈 | [發佈流程](docs/RELEASE.md) |
 

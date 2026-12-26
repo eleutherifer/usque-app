@@ -2,6 +2,21 @@
 const Map<String, String> kIdCatalog = <String, String>{
   'dns_doh_url': 'URL DoH',
   'dns_invalid_doh_url': 'Masukkan URL HTTPS DNS yang valid',
+  'zt_mesh_inbound': 'Izinkan koneksi WARP-to-WARP masuk',
+  'zt_mesh_hint':
+      'Hanya rentang IP bawaan Mesh. Koneksi dimulai ulang saat diterapkan.',
+  'zt_mesh_warning':
+      'Perangkat lain di organisasi Anda dapat mengakses layanan di perangkat ini melalui Cloudflare dengan TCP, UDP, dan ping. Periksa firewall dan kebijakan organisasi terlebih dahulu.',
+  'zt_private_title': 'Jaringan privat Zero Trust',
+  'zt_private_help':
+      'Untuk akun ini, masukkan satu CIDR privat atau akhiran domain dan IP DNS privat per baris. Kosongkan untuk menonaktifkan. Tidak ada percobaan ulang lewat DNS publik.',
+  'zt_private_requires':
+      'Memerlukan VPN, CONNECT-IP, dan Kill Switch. DNS dan DNS proksi harus melalui terowongan. Matikan proksi berantai.',
+  'zt_mesh_status': 'IP perangkat · Akses Cloudflare Mesh belum diverifikasi',
+  'warp_exit_ip': 'Versi IP keluar WARP',
+  'dual_stack': 'Dual stack (IPv4 dan IPv6)',
+  'warp_exit_ip_hint':
+      'Hanya berlaku untuk pintu keluar WARP. Preferensi endpoint, koneksi langsung, dan pintu keluar proksi berantai tetap sama.',
   'warp_dns_type': 'DNS WARP',
   'warp_dns_bootstrap_optional': 'Opsional',
   'warp_dns_plain': 'DNS biasa',
@@ -10,6 +25,8 @@ const Map<String, String> kIdCatalog = <String, String>{
   'warp_dns_invalid_name': 'Masukkan nama server',
   'warp_dns_invalid_path': 'Masukkan jalur yang valid',
   'warp_dns_invalid_bootstrap': 'Masukkan 1–8 alamat IP',
+  'warp_dns_ipv4_required':
+      'Mode khusus IPv4 di WARP memerlukan setidaknya satu alamat DNS IPv4.',
 
   'disable_quic': "Nonaktifkan QUIC",
   'disable_quic_managed': 'Dikelola otomatis oleh koneksi ini',
@@ -18,6 +35,8 @@ const Map<String, String> kIdCatalog = <String, String>{
   'disable_quic_unsupported':
       'Pemblokiran QUIC saat ini tidak tersedia. Mulai ulang Usque; jika masih tidak tersedia, periksa pembaruan di Pengaturan.',
   'technical_details': 'Detail teknis',
+  'diag_skip_unobserved':
+      'Data yang diperlukan untuk pemeriksaan ini tidak tersedia dalam sesi ini.',
   'diag_skip_disconnected': 'Hubungkan untuk menjalankan pemeriksaan ini.',
   'diag_skip_disabled': 'Fitur ini dinonaktifkan.',
   'diag_skip_unsupported': 'Pemeriksaan ini tidak tersedia di perangkat ini.',
@@ -39,6 +58,8 @@ const Map<String, String> kIdCatalog = <String, String>{
   'tray_connect_profile': 'Sambungkan akun saat ini',
   'tray_disconnect_profile': 'Putuskan akun saat ini',
   'tray_disconnect_exit': 'Putuskan dan keluar',
+  'notice_session_ended':
+      'Kontak Usque dengan proses latar belakang terputus dan koneksi berakhir. Pilih Sambungkan untuk mencoba lagi.',
   'notice_connection_interrupted':
       'Koneksi terputus. Usque sedang mencoba memulihkannya.',
   'notice_connection_failed':
@@ -359,7 +380,7 @@ const Map<String, String> kIdCatalog = <String, String>{
       'Periksa masalah koneksi, ekspor log, dan kelola data lokal.',
   'engine_status': 'Informasi koneksi',
   'version': 'Versi',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Log lokal',
   'export_diagnostics': 'Ekspor bundel diagnostik',
   'diagnostics_saved': 'Bundel diagnostik disimpan ke',
@@ -464,6 +485,8 @@ const Map<String, String> kIdCatalog = <String, String>{
   'diag_summary_passed': 'Lulus {count}',
   'diag_summary_warnings': 'Peringatan {count}',
   'diag_summary_failed': 'Gagal {count}',
+  'diag_physical_inferred':
+      'Usque menyimpulkan adanya jalur jaringan dari koneksi saat ini. Antarmuka fisik tidak diperiksa langsung. Jika koneksi berfungsi, tidak perlu tindakan.',
   'diag_summary_skipped': 'Dilewati {count}',
   'diag_check_results': 'Hasil pemeriksaan',
   'diag_check_results_empty': 'Mulai diagnostik untuk memeriksa koneksi Anda.',
@@ -680,4 +703,62 @@ const Map<String, String> kIdCatalog = <String, String>{
   "routing_pending":
       "Aturan yang diunduh diterapkan setelah tersambung kembali.",
   'routing_current': "Koneksi saat ini",
+  'tunnelIntro':
+      "Bagikan layanan lokal atau jaringan privat melalui Cloudflare. Berbagi akan berhenti saat Anda keluar dari Usque.",
+  'tunnelInstall': "Unduh konektor bertanda tangan digital",
+  'tunnelImport': "Impor konektor bertanda tangan digital",
+  'tunnelPath': "Lokasi paket lokal",
+  'tunnelMissing': "Konektor belum diunduh",
+  'tunnelHost': "Host baru",
+  'tunnelPrivate': "Jaringan privat",
+  'tunnelPublic': "Situs web publik",
+  'tunnelAccess': "Situs web dengan Cloudflare Access",
+  'tunnelManaged': "Buat sumber daya Cloudflare khusus",
+  'tunnelExisting': "Gunakan terowongan yang ada",
+  'tunnelRules': "Satu aturan per baris · CIDR TCP/UDP port atau rentang port",
+  'tunnelOrigin': "IP dan port lokal",
+  'tunnelTeam': "Nama tim",
+  'tunnelEmails': "Alamat email yang diizinkan, pisahkan dengan koma",
+  'tunnelEgress': "Koneksi ke Cloudflare",
+  'tunnelPhysical': "Jaringan fisik · port 7844",
+  'tunnelWarp': "Hanya melalui WARP",
+  'tunnelReview': "Tinjau pengaturan berbagi",
+  'tunnelConfirm':
+      "Hanya tujuan lokal yang disetujui yang dapat dijangkau. Orang dengan hak akses dapat menggunakan layanan ini.",
+  'tunnelWarnPublic':
+      "Siapa pun di Internet dapat mengakses situs web ini tanpa login.",
+  'tunnelWarnPrivate':
+      "Perangkat lain di organisasi Anda mungkin dapat mengakses port ini. Periksa kebijakan Gateway Anda.",
+  'tunnelWarnAccess':
+      "Hanya alamat email dalam daftar dengan kredensial Cloudflare Access yang valid yang diizinkan.",
+  'tunnelCreate': "Buat sumber daya cloud",
+  'tunnelRemove': "Hapus sumber daya cloud",
+  'tunnelStopAll': "Hentikan semua berbagi",
+  'tunnelVerifiedAbsent':
+      'Saya sudah memastikan di Cloudflare bahwa sumber daya di atas tidak ada. Hapus catatannya jika pemeriksaan berikutnya juga tidak menemukannya.',
+  'tunnelRemoveWarn':
+      "Hapus sumber daya Cloudflare yang dibuat untuk host ini? Jika Anda hanya berhenti berbagi, sumber daya akan tetap ada.",
+  'tunnelFailed': "Tidak dapat berbagi. Periksa pengaturan dan jaringan.",
+  'tunnelInvalid': 'Periksa kolom wajib dan formatnya.',
+  'tunnelSecret':
+      "Disimpan di brankas kredensial sistem. Kosongkan untuk menggunakan kembali.",
+  'tunnelTemporary': "Digunakan sekali dan tidak disimpan.",
+  'tunnelOnline': "Konektor online",
+  'tunnelUnverified': "Akses eksternal belum diverifikasi",
+  'tunnelLocal': "Layanan lokal terjangkau",
+  'tunnelRunning': "Berbagi aktif",
+  'tunnelStopped': "Dihentikan",
+  'tunnelStart': "Mulai berbagi",
+  'tunnelStop': "Berhenti berbagi",
+  'tunnelPending': "Menunggu Cloudflare",
+  'tunnelRecovery': "Sumber daya cloud perlu ditinjau",
+  'tunnelExit':
+      "Biarkan Usque berjalan di baki sistem agar berbagi tetap aktif.",
+  'tunnelAcknowledge': "Saya memahami siapa yang dapat mengakses layanan ini.",
+  'tunnelOffline': "Simpan tanpa memulai",
+  'tunnelDelete': "Hapus host",
+  'tunnelDeleteWarn': "Hapus host dan token tersimpan dari perangkat ini?",
+  'tunnelAddress': 'Nama host publik',
+  'tunnelName': 'Nama',
+  'tunnelUnknown': "Tidak tersedia di versi Usque ini",
 };

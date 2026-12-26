@@ -2,6 +2,21 @@
 const Map<String, String> kTrCatalog = <String, String>{
   'dns_doh_url': 'DoH URL’si',
   'dns_invalid_doh_url': 'Geçerli bir HTTPS DNS URL’si girin',
+  'zt_mesh_inbound': 'Gelen WARP-to-WARP bağlantılarına izin ver',
+  'zt_mesh_hint':
+      'Yalnızca varsayılan Mesh IP aralıkları. Uygulandığında yeniden bağlanır.',
+  'zt_mesh_warning':
+      'Kuruluşunuzdaki diğer cihazlar Cloudflare üzerinden TCP, UDP ve ping ile bu cihazdaki hizmetlere ulaşabilir. Önce güvenlik duvarını ve kuruluş politikalarını kontrol edin.',
+  'zt_private_title': 'Zero Trust özel ağı',
+  'zt_private_help':
+      'Bu hesap için her satıra bir özel CIDR veya alan adı son eki ve özel DNS IP adresi girin. Kapatmak için temizleyin. Genel DNS ile yeniden denenmez.',
+  'zt_private_requires':
+      'VPN, CONNECT-IP ve Kill Switch gerekir. DNS ve proxy DNS’i tünelden geçmelidir. Zincir proxy’yi kapatın.',
+  'zt_mesh_status': 'Cihaz IP adresi · Cloudflare Mesh erişimi doğrulanmadı',
+  'warp_exit_ip': 'WARP çıkış IP sürümü',
+  'dual_stack': 'Çift yığın (IPv4 ve IPv6)',
+  'warp_exit_ip_hint':
+      'Yalnızca WARP çıkışı için geçerlidir. Uç nokta tercihleri, doğrudan bağlantılar ve zincir proxy çıkışı değişmez.',
   'warp_dns_type': 'WARP DNS',
   'warp_dns_bootstrap_optional': 'İsteğe bağlı',
   'warp_dns_plain': 'Normal DNS',
@@ -10,6 +25,8 @@ const Map<String, String> kTrCatalog = <String, String>{
   'warp_dns_invalid_name': 'Sunucu adını girin',
   'warp_dns_invalid_path': 'Geçerli bir yol girin',
   'warp_dns_invalid_bootstrap': '1–8 IP adresi girin',
+  'warp_dns_ipv4_required':
+      "WARP'ın yalnızca IPv4 modunda DNS için en az bir IPv4 adresi gerekir.",
 
   'disable_quic': "QUIC’i devre dışı bırak",
   'disable_quic_managed': 'Bu bağlantı tarafından otomatik olarak yönetilir',
@@ -18,6 +35,7 @@ const Map<String, String> kTrCatalog = <String, String>{
   'disable_quic_unsupported':
       'QUIC engelleme şu anda kullanılamıyor. Usque’yi yeniden başlatın; hâlâ kullanılamıyorsa Ayarlar’dan güncellemeleri denetleyin.',
   'technical_details': 'Teknik ayrıntılar',
+  'diag_skip_unobserved': 'Bu oturumda denetim için gereken veriler alınamadı.',
   'diag_skip_disconnected': 'Bu kontrolü çalıştırmak için bağlanın.',
   'diag_skip_disabled': 'Bu özellik kapalı.',
   'diag_skip_unsupported': 'Bu kontrol bu cihazda kullanılamıyor.',
@@ -40,6 +58,8 @@ const Map<String, String> kTrCatalog = <String, String>{
   'tray_connect_profile': 'Geçerli hesabı bağla',
   'tray_disconnect_profile': 'Geçerli hesabın bağlantısını kes',
   'tray_disconnect_exit': 'Bağlantıyı kes ve çık',
+  'notice_session_ended':
+      'Usque arka plan işlemiyle iletişimi kaybetti ve bağlantı kesildi. Tekrar denemek için Bağlan’ı seçin.',
   'notice_connection_interrupted':
       'Bağlantı kesildi. Usque bağlantıyı geri yüklemeye çalışıyor.',
   'notice_connection_failed':
@@ -362,7 +382,7 @@ const Map<String, String> kTrCatalog = <String, String>{
       'Bağlantı sorunlarını kontrol edin, günlükleri dışa aktarın ve yerel verileri yönetin.',
   'engine_status': 'Bağlantı bilgileri',
   'version': 'Sürüm',
-  'app_version': 'Usque 0.4.0',
+  'app_version': 'Usque 0.4.1',
   'logs': 'Yerel günlükler',
   'export_diagnostics': 'Tanılama paketini dışa aktar',
   'diagnostics_saved': 'Tanılama paketi şuraya kaydedildi',
@@ -468,6 +488,8 @@ const Map<String, String> kTrCatalog = <String, String>{
   'diag_summary_passed': 'Geçti {count}',
   'diag_summary_warnings': 'Uyarılar {count}',
   'diag_summary_failed': 'Başarısız {count}',
+  'diag_physical_inferred':
+      'Usque ağ yolunu mevcut bağlantıdan çıkardı. Fiziksel ağ arayüzü doğrudan denetlenmedi. Bağlantı çalışıyorsa işlem yapmanız gerekmez.',
   'diag_summary_skipped': 'Atlandı {count}',
   'diag_check_results': 'Denetim sonuçları',
   'diag_check_results_empty':
@@ -684,4 +706,64 @@ const Map<String, String> kTrCatalog = <String, String>{
       "Reklam engelleme kuralları kullanılamıyor. Bağlantılar ve özel kurallar çalışmaya devam eder.",
   "routing_pending": "İndirilen kurallar yeniden bağlanınca uygulanır.",
   'routing_current': "Geçerli bağlantı",
+  'tunnelIntro':
+      "Cloudflare üzerinden yerel bir hizmeti veya özel ağı paylaşın. Usque’den çıktığınızda paylaşım durur.",
+  'tunnelInstall': "İmzalı bağlayıcıyı indir",
+  'tunnelImport': "İmzalı bağlayıcıyı içe aktar",
+  'tunnelPath': "Yerel paket yolu",
+  'tunnelMissing': "Bağlayıcı indirilmedi",
+  'tunnelHost': "Yeni ana makine",
+  'tunnelPrivate': "Özel ağ",
+  'tunnelPublic': "Herkese açık web sitesi",
+  'tunnelAccess': "Cloudflare Access korumalı web sitesi",
+  'tunnelManaged': "Özel Cloudflare kaynakları oluştur",
+  'tunnelExisting': "Mevcut bir tüneli kullan",
+  'tunnelRules':
+      "Her satıra bir kural · CIDR TCP/UDP bağlantı noktası veya aralığı",
+  'tunnelOrigin': "Yerel IP ve bağlantı noktası",
+  'tunnelTeam': "Ekip adı",
+  'tunnelEmails': "İzin verilen e-posta adresleri, virgülle ayırın",
+  'tunnelEgress': "Cloudflare bağlantısı",
+  'tunnelPhysical': "Fiziksel ağ · bağlantı noktası 7844",
+  'tunnelWarp': "Yalnızca WARP üzerinden",
+  'tunnelReview': "Paylaşımı gözden geçir",
+  'tunnelConfirm':
+      "Yalnızca onaylanan yerel hedeflere erişilebilir. Erişim izni olan kişiler bu hizmetleri kullanabilir.",
+  'tunnelWarnPublic':
+      "İnternetteki herkes oturum açmadan bu web sitesine erişebilir.",
+  'tunnelWarnPrivate':
+      "Kuruluşunuzdaki diğer cihazlar bu bağlantı noktalarına erişebilir. Gateway politikalarınızı kontrol edin.",
+  'tunnelWarnAccess':
+      "Yalnızca geçerli Cloudflare Access kimlik bilgilerine sahip, listede yer alan e-posta adreslerine izin verilir.",
+  'tunnelCreate': "Bulut kaynaklarını oluştur",
+  'tunnelRemove': "Bulut kaynaklarını sil",
+  'tunnelStopAll': "Tüm paylaşımları durdur",
+  'tunnelVerifiedAbsent':
+      'Yukarıdaki kaynağın Cloudflare üzerinde bulunmadığını doğruladım. Sonraki kontrolde de bulunmazsa kaydını sil.',
+  'tunnelRemoveWarn':
+      "Bu ana makine için oluşturulan Cloudflare kaynakları silinsin mi? Yalnızca paylaşımı durdurursanız kaynaklar korunur.",
+  'tunnelFailed': "Paylaşım kullanılamıyor. Ayarları ve ağı kontrol edin.",
+  'tunnelInvalid': 'Zorunlu alanları ve biçimlerini kontrol edin.',
+  'tunnelSecret':
+      "Sistemin kimlik bilgisi kasasında saklanır. Yeniden kullanmak için boş bırakın.",
+  'tunnelTemporary': "Bir kez kullanılır ve kaydedilmez.",
+  'tunnelOnline': "Bağlayıcı çevrimiçi",
+  'tunnelUnverified': "Dış erişim doğrulanmadı",
+  'tunnelLocal': "Yerel hizmete ulaşıldı",
+  'tunnelRunning': "Etkin paylaşımlar",
+  'tunnelStopped': "Durduruldu",
+  'tunnelStart': "Paylaşımı başlat",
+  'tunnelStop': "Paylaşımı durdur",
+  'tunnelPending': "Cloudflare bekleniyor",
+  'tunnelRecovery': "Bulut kaynakları gözden geçirilmeli",
+  'tunnelExit':
+      "Paylaşıma devam etmek için Usque’yi sistem tepsisinde çalışır durumda bırakın.",
+  'tunnelAcknowledge': "Bu hizmete kimlerin erişebileceğini anlıyorum.",
+  'tunnelOffline': "Başlatmadan kaydet",
+  'tunnelDelete': "Ana makineyi sil",
+  'tunnelDeleteWarn':
+      "Ana makine ve kayıtlı belirteci bu cihazdan kaldırılsın mı?",
+  'tunnelAddress': 'Genel ana makine adı',
+  'tunnelName': 'Ad',
+  'tunnelUnknown': "Usque’nin bu sürümünde kullanılamıyor",
 };

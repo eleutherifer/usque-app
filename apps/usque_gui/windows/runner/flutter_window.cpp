@@ -171,6 +171,40 @@ std::optional<flutter::EncodableMap> ReadWarpConfiguration(
   return file;
 }
 
+// Return only the selected path. Opening the image or authorizing it is
+// outside the GUI's trust boundary. Do not follow shortcuts, change the
+// process directory or ask the shell to add this file to Recent Items.
+std::optional<std::string> ChooseApplicationPath(HWND owner, bool& cancelled) {
+  cancelled = false;
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&dialog)))) {
+    return std::nullopt;
+  }
+  const COMDLG_FILTERSPEC filters[] = {{L"*.exe", L"*.exe"}};
+  DWORD options = 0;
+  IShellItem* item = nullptr;
+  if (SUCCEEDED(dialog->SetFileTypes(1, filters)) &&
+      SUCCEEDED(dialog->GetOptions(&options)) &&
+      SUCCEEDED(dialog->SetOptions(
+          options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM |
+          FOS_NODEREFERENCELINKS | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT))) {
+    const HRESULT shown = dialog->Show(owner);
+    cancelled = shown == HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    if (SUCCEEDED(shown)) dialog->GetResult(&item);
+  }
+  dialog->Release();
+  if (item == nullptr) return std::nullopt;
+  PWSTR path = nullptr;
+  const HRESULT resolved = item->GetDisplayName(SIGDN_FILESYSPATH, &path);
+  item->Release();
+  std::string selected;
+  if (SUCCEEDED(resolved) && path != nullptr) selected = Utf8FromUtf16(path);
+  CoTaskMemFree(path);
+  if (selected.empty() || selected.size() > 4096) return std::nullopt;
+  return selected;
+}
+
 constexpr UINT kEngineIpcComplete = WM_APP + 17;
 constexpr UINT kEngineEventAvailable = WM_APP + 18;
 constexpr UINT kTrayCallback = WM_APP + 19;
@@ -183,6 +217,7 @@ constexpr UINT kTrayToggle = 41002;
 constexpr UINT kTrayDisconnectExit = 41003;
 constexpr UINT kTrayTunnel = 41005;
 constexpr UINT kTraySystemProxy = 41006;
+constexpr UINT kTrayStopTunnelHosts = 41007;
 constexpr wchar_t kCloseToTrayValue[] = L"CloseToTray";
 std::atomic<uint64_t> g_engine_event_generation = 0;
 const UINT kTaskbarCreated = ::RegisterWindowMessageW(L"TaskbarCreated");
@@ -462,6 +497,24 @@ bool FlutterWindow::OnCreate() {
           result->Success();
           return;
         }
+        if (call.method_name() == "chooseApplicationPath") {
+          if (file_picker_busy_) {
+            result->Error("PER_APP_PICKER_BUSY", "A file picker is already open.");
+            return;
+          }
+          file_picker_busy_ = true;
+          bool cancelled = false;
+          auto path = ChooseApplicationPath(GetHandle(), cancelled);
+          file_picker_busy_ = false;
+          if (path) {
+            result->Success(flutter::EncodableValue(std::move(*path)));
+          } else if (cancelled) {
+            result->Success();
+          } else {
+            result->Error("PER_APP_PICKER_UNAVAILABLE", "Could not select a program.");
+          }
+          return;
+        }
         if (call.method_name() == "readWarpConfiguration") {
           if (file_picker_busy_) {
             result->Error("IMPORT_FILE_BUSY", "A file picker is already open.");
@@ -529,26 +582,42 @@ bool FlutterWindow::OnCreate() {
               arguments->find(flutter::EncodableValue("pipe_name"));
           const auto request_iterator =
               arguments->find(flutter::EncodableValue("request"));
+          const auto timeout_iterator =
+              arguments->find(flutter::EncodableValue("timeout_ms"));
           if (pipe_iterator == arguments->end() ||
-              request_iterator == arguments->end()) {
-            result->Error("ENGINE_IPC_INVALID_ARGUMENT",
-                          "Named Pipe name or request frame is missing.");
+              request_iterator == arguments->end() ||
+              timeout_iterator == arguments->end()) {
+            result->Error(
+                "ENGINE_IPC_INVALID_ARGUMENT",
+                "Named Pipe name, request frame or timeout is missing.");
             return;
           }
           const auto* pipe_name =
               std::get_if<std::string>(&pipe_iterator->second);
           const auto* request =
               std::get_if<std::vector<uint8_t>>(&request_iterator->second);
-          if (pipe_name == nullptr || request == nullptr) {
+          int64_t timeout_ms = 0;
+          if (const auto* timeout_32 =
+                  std::get_if<int32_t>(&timeout_iterator->second)) {
+            timeout_ms = *timeout_32;
+          } else if (const auto* timeout_64 =
+                         std::get_if<int64_t>(&timeout_iterator->second)) {
+            timeout_ms = *timeout_64;
+          }
+          if (pipe_name == nullptr || request == nullptr || timeout_ms <= 0 ||
+              timeout_ms > std::numeric_limits<uint32_t>::max()) {
             result->Error("ENGINE_IPC_INVALID_ARGUMENT",
                           "Named Pipe arguments have invalid types.");
             return;
           }
           const HWND window = GetHandle();
+          // The native deadline releases this thread when the Engine stalls.
           std::thread([window, pipe_name = *pipe_name, request = *request,
+                       timeout_ms = static_cast<uint32_t>(timeout_ms),
                        result = std::move(result)]() mutable {
             auto* pending = new PendingEngineReply{
-                std::move(result), ExchangeEngineFrame(pipe_name, request)};
+                std::move(result),
+                ExchangeEngineFrame(pipe_name, request, timeout_ms)};
             if (!::PostMessageW(window, kEngineIpcComplete, 0,
                                 reinterpret_cast<LPARAM>(pending))) {
               delete pending;
@@ -786,6 +855,7 @@ bool FlutterWindow::OnCreate() {
           assign_label(tray_disconnect_, "disconnect");
           assign_label(tray_exit_, "disconnect_exit");
           tray_tunnel_label_ = Utf16FromUtf8(read_utf8("tunnel_label"));
+          tray_stop_tunnel_hosts_ = Utf16FromUtf8(read_utf8("stop_tunnel_hosts"));
           tray_system_proxy_label_ =
               Utf16FromUtf8(read_utf8("system_proxy_label"));
           tray_connection_enabled_ = read_bool("connection_enabled");
@@ -1140,6 +1210,10 @@ void FlutterWindow::ShowTrayMenu() {
                       (available ? MF_ENABLED : MF_GRAYED),
                   kTraySystemProxy, tray_system_proxy_label_.c_str());
   }
+  if (!tray_stop_tunnel_hosts_.empty()) {
+    ::AppendMenuW(menu, MF_STRING, kTrayStopTunnelHosts,
+                  tray_stop_tunnel_hosts_.c_str());
+  }
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   ::AppendMenuW(menu, MF_STRING, kTrayDisconnectExit, tray_exit_.c_str());
   POINT point{};
@@ -1157,6 +1231,8 @@ void FlutterWindow::ShowTrayMenu() {
     InvokeTrayCommand("toggleTunnel", false);
   } else if (command == kTraySystemProxy) {
     InvokeTrayCommand("toggleSystemProxy", false);
+  } else if (command == kTrayStopTunnelHosts) {
+    InvokeTrayCommand("stopTunnelHosts", false);
   } else if (command == kTrayDisconnectExit) {
     RequestDisconnectAndExit();
   }
@@ -1279,7 +1355,12 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         pending->result->Success(
             flutter::EncodableValue(pending->ipc.response));
       } else {
-        pending->result->Error("ENGINE_IPC_UNAVAILABLE", pending->ipc.error);
+        // Like the Linux bridge, an expired deadline is a timeout, never an
+        // IPC outage that Dart may retry: the Engine may still be executing.
+        pending->result->Error(pending->ipc.timed_out
+                                   ? "ENGINE_REQUEST_TIMEOUT"
+                                   : "ENGINE_IPC_UNAVAILABLE",
+                               pending->ipc.error);
       }
       return 0;
     }

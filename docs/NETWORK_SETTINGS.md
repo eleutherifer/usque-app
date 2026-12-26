@@ -28,6 +28,47 @@ GEO 校验在内存中保留一份已解析规则，每次保存仍读取规则�
 未变时复用，规则变化、损坏或缺失时重新校验或拒绝保存。当前 DNS 防绕过检查、
 配置锁、临时文件同步及原子替换保持不变。
 
+## WARP exit IP version / WARP 出口 IP 版本
+
+Open **Settings → Advanced network settings → WARP exit IP version**. Choose
+**Dual stack (IPv4 and IPv6)**, the default, or **IPv4 only**, then select
+**Apply changes**. An active standalone WARP session reconnects. Resetting
+Advanced settings stages dual stack. Accounts and scenes share this setting.
+
+IPv4 only applies to the WARP exit for device traffic and local HTTP and
+SOCKS5 proxies. An IPv6 endpoint can still carry the connection. The VPN
+continues to capture both families. After routing, WARP rejects IPv6 traffic
+and the built-in DNS service returns an empty answer for tunnel-only AAAA
+queries. Use a DNS server reachable over IPv4. IPv6-only destinations are
+unavailable through WARP. Direct rules and chain exits keep their own routing.
+
+打开**设置 → 高级网络设置 → WARP 出口 IP 版本**，选择**双栈（IPv4 和 IPv6）**
+（默认）或**仅 IPv4**，然后点击**应用修改**。已连接的独立 WARP 会话会重新连接。
+恢复默认会将选项改回双栈，应用后生效。所有账号和场景共用此设置。
+
+选择仅 IPv4 后，虚拟网卡和本地 HTTP、SOCKS5 代理经 WARP 出口访问目标时只使用
+IPv4，连接 WARP 的端点仍可使用 IPv6。VPN 继续接管双栈流量，分流后拦截原本会走
+WARP 的 IPv6 流量。内置 DNS 对仅走 WARP 的 AAAA 查询返回空结果。请确保 DNS
+服务器可通过 IPv4 访问。仅支持 IPv6 的目标无法通过 WARP 访问。直连规则和链式代理
+出口不受影响。
+
+## WARP exit region / WARP 出口地区
+
+[WARP exit region](WARP_EXIT_REGION.md) saves a **Smart** target country or a
+manual helper reference. Scenes use the same settings. Smart verifies the final
+WARP country. A manual selection shows the temporary server's location at setup.
+Changing the active requirement, helper or access method requires
+a reconnect. The engine derives one H3 CONNECT-IP connection from the saved
+profile and temporarily uses remote proxy DNS when edge resolution requires L4.
+The confirmation covers these overrides and turning off a long-lived chain.
+Switching the region off restores the saved preferences. Failure to apply a
+regional exit cannot trigger automatic rollback to another exit.
+
+[WARP 出口地区](WARP_EXIT_REGION.md)可按场景保存 Smart 目标地区或手动辅助节点引用。
+Smart 核验最终 WARP 出口地区，手动模式显示建连时的辅助节点地区。更改生效中的地区、辅助节点或接入方式时需要重连。
+确认后临时使用单条 H3 CONNECT-IP，必要时切换代理 DNS，并停用长期链式代理。
+关闭地区模式会恢复已保存的偏好，核验失败不会自动回到其他出口。
+
 ## Parallel MASQUE connections
 
 Open **Advanced network settings → MASQUE multiplexed connections**, enter **1–8** (default
@@ -145,11 +186,12 @@ and endpoint public-key pin checks remain enforced. See the
 [fingerprint guide](TLS_FINGERPRINT.md) for instructions, scope and compatibility
 limits.
 
-The `tls_fingerprint` field was introduced in schema 25. Current values are
-`default` (displayed as **unsafe**) and `chrome155`; missing values use Chrome 155.
-The unreleased `chrome131` value has no migration or alias. Profile protobuf
-field 26 carries unsafe = 1 (the historical `DEFAULT` enum name) or Chrome 155 = 3;
-unspecified = 0 uses Chrome 155, and value 2 is retired. Capability
+The `tls_fingerprint` field was introduced in schema 25. Profile protobuf
+field 26 accepts `default` (unsafe, 1), `chrome155` (3), `default_pq` (4) and
+`chrome155_pq` (5). The last two require X25519MLKEM768. An absent value or 0
+selects Chrome 155 without the requirement. Value 2 (`chrome131`) is retired.
+Both controls share the same setting so older readers reject unknown strict
+presets instead of losing the requirement during a settings update. Capability
 field 48 (`tls_fingerprints`) advertises supported values. The settings mask is
 `tls_fingerprint`. Unknown explicit values are rejected. The GUI disables the
 picker for an older engine and does not silently connect a saved Chrome profile
@@ -159,6 +201,7 @@ using unsafe.
 再点击 **应用修改**。此选项由所有账号共享；连接稳定时应用会重新连接，其他状态
 遵循下述应用规则。新配置、缺省值及恢复默认值使用 Chrome 155，已保存的显式选择保持不变；
 原“默认”选项显示为 unsafe，客户端认证和端点公钥校验不变。
+**强制后量子密钥交换** 默认关闭。开启后只允许 X25519MLKEM768，详见[指纹设置](TLS_FINGERPRINT.md)。
 
 ## Zero Trust endpoint editing / Zero Trust 端点编辑
 
@@ -276,7 +319,8 @@ Open **Settings → Advanced network settings → Endpoint → Custom → Built-
 presets**, choose a country, and **Apply changes**. Zero Trust can open the
 built-in picker directly. The country is shared across accounts; the native
 engine matches the preset to the authenticated account. The available countries
-are United States, Germany and Finland. The picker shows the country and a short
+are the United States, Germany, Finland, the Netherlands, the United Kingdom
+and Malaysia. The picker shows the country and a short
 IPv6-only hint. An unverified account must be verified before using a preset.
 
 Selecting a preset guides incompatible IP policies to **IPv6 endpoint only**
@@ -294,7 +338,8 @@ never saved in place of the country selection. Port and SNI keep their existing
 values; preset resolution only selects the endpoint address. The normal
 observed exit region remains authoritative, including with a chain exit.
 
-Schema 26 adds optional `endpoint.preset_region` (`us`, `de`, `fi`). Older
+Schema 26 introduced the optional `endpoint.preset_region` field. Supported
+codes are `us`, `de`, `fi`, `nl`, `gb` and `my`. Older
 configurations default to no preset. Saving Automatic or Manual entry and
 restoring defaults clear the active preset while retaining numeric custom
 addresses. Reauthentication keeps the shared country and clears the manual ZT
@@ -310,7 +355,7 @@ Diagnostic handshakes retain the discovery generation through socket admission;
 their fallback check distinguishes IPv6-to-IPv4 attempts from H3-to-H2 fallback.
 
 进入 **设置 → 高级网络设置 → 端点 → 自定义 → 内置预设**，选择国家后点击
-**应用修改**。可选择美国、德国、芬兰，国家由所有账号共享，按已验证的账号自动匹配。
+**应用修改**。可选择美国、德国、芬兰、荷兰、英国、马来西亚，国家由所有账号共享，按已验证的账号自动匹配。
 界面显示国家和“仅使用 IPv6 端点”简短说明。
 选择时按需引导至“仅使用 IPv6 端点”或“优先 IPv6 端点”；取消不改变草稿。
 优先 IPv6 失败后可使用原 IPv4，界面会提示地区可能变化。每次连接或重连重新
@@ -582,6 +627,10 @@ read saved settings. A cold application failure can attempt one runtime
 restoration using the previous session, without changing the durable file.
 Android keeps the confirmed recovery profile separate from an in-progress
 settings target and confirms the target after native and platform completion.
+Changing the active region, helper or access path, or revoking Mesh inbound,
+retires the old automatic recovery target. A restarted Android service checks
+the persisted selection again before admitting a saved recovery profile.
+The previous owner remains protected from deletion until cleanup completes.
 
 Android startup preferences, recovery records and per-app policy use separate
 versioned files. Every read and field patch takes the same stable file lock;
@@ -615,6 +664,31 @@ session ID so it cannot finish a later session. Android drains older settings
 writes before acknowledging the stop, resets native settings and diagnostic
 state, and releases the service binding after the local wipe.
 
+Desktop reset checks the host catalogue and outstanding cloud operations
+before stopping the session. It waits for platform recovery before replacing
+the configuration or deleting credentials. A storage failure can leave
+partial work after the configuration has been replaced. The Engine records
+the affected account IDs before replacement and keeps the host index until
+its tokens are removed. To finish interrupted cleanup, confirm Clear All Data
+again. Startup and read-only receipt queries do not resume deletion. Each
+Engine instance remembers up to 1,024 successful reset IDs. At capacity,
+restart the Engine before issuing another reset with a new ID.
+
+For a custom desktop configuration, the Engine keeps auxiliary files under
+`<config>.usque-data` and downloaded rules under `<config>.usque-cache`.
+When upgrading, keep the old directory accessible. The Engine imports only
+referenced chain profiles, matching provider records, selected subscriptions
+and applicable rule data. Check the imported subscription URLs before
+re-enabling automatic refresh. Unrelated files and original shared copies
+remain in place. Review any old copies before removing them manually.
+`--validate-only` checks migrations in memory and never writes a backup.
+
+On Linux and macOS, new encrypted profile records use an OS vault key for
+the canonical data directory. Keep the directory at its original path.
+Clearing one store retires its key and preserves the older per-user key
+needed for legacy records and proxy recovery. A locked vault or an
+authentication failure never triggers creation of a replacement key.
+
 The updater holds file ownership through download, verification, publication
 and cleanup. A late publication after reset is discarded before a later download
 can reuse the same path. Stream, HTTP and file cleanup run independently; cleanup
@@ -641,15 +715,16 @@ network requests, runtime shutdown, and TUN operations stay outside the store
 transaction.
 
 Settings operation tracking does not add a configuration schema version. The
-current [configuration schema](../crates/usque-core/src/config/mod.rs) is 30.
+current [configuration schema](../crates/usque-core/src/config/mod.rs) is 31.
 Schemas 19–23 retain bypass, endpoint, initial-identity, WARP DNS and Zero Trust
 migration; schema 24 converts custom targets to routing rules; schema 25 adds
 the shared TLS fingerprint (using Chrome 155 for missing settings and migration
 from schema 24 while preserving explicit choices); schema 26 initializes older
 settings without an IPv6 preset; schema 27 adds local connection scenes;
 schema 28 adds the shared MASQUE connection count; schema 29 raises custom
-routing limits to 4096 rules per kind / 384 KiB total; and schema 30 adds
-endpoint subscriptions and per-tier bindings. See the
+routing limits to 4096 rules per kind / 384 KiB total; schema 30 adds
+endpoint subscriptions and per-tier bindings; and schema 31 lets VPN Gate name a
+country instead of a server. See the
 [migration implementation](../crates/usque-core/src/storage.rs).
 Epochs, sequences, operation IDs, and network-settings application
 state are in memory and do not create a durable operation log. Passwords are
@@ -922,15 +997,22 @@ The internal Agent capability `protected_tunnel_replacement` supports changing
 an operation while its applied Kill Switch is enabled. `ReplaceTunnel` checks
 the authenticated owner, device lease and journal generation, then installs a
 persistent WFP guard before restoring the old operation and preparing the new
-one. The guard has its own provider and sublayer. Journal schema 7 retains the
-replacement record introduced in schema 5 outside ordinary cleanup steps.
+one. The guard has its own provider and sublayer. Ordinary journals use schema
+7 and retain the replacement record introduced in schema 5 outside ordinary
+cleanup steps. A [staged secondary adapter](windows-lifecycle.md#restricted-device-recovery)
+requires schema 8. A [Windows application session](DESKTOP_PER_APP.md)
+uses schema 9 on the primary adapter. Either blocks replacement until
+retirement. Lists and session consent are separate from network settings.
 Compatible schemas 2–6 migrate conservatively without inventing replacement or
 preset authorization; older Agents reject newer journal schemas.
 
 The bridge preserves the intersection of the old and requested static LAN/CIDR
 bypasses. Retargeting a failed replacement can only narrow that bridge's existing
 exceptions. Exact Engine bootstrap targets remain available, including bounded
-automatic endpoint leases mirrored into both WFP sublayers. The bridge grants
+automatic endpoint leases mirrored into both WFP sublayers. A standalone
+WARP target keeps its known address assignment under the bridge. Region
+helpers use the same scoped grants as at first connection. Only a long-lived
+chain defers network configuration to negotiate its final assignment. The bridge grants
 no general application, business-flow or TUN-interface exemption. Saved bypass
 and Kill Switch preferences are unchanged; the complete requested policy takes
 effect after the target is committed.

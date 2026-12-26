@@ -5,12 +5,22 @@
 #include "linux_preferences_store.h"
 #include "startup_observation.h"
 #include "proton_verification.h"
+#include "tray_activation.h"
+
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
+#ifdef USQUE_XDG_ACTIVATION
+#include "wayland_activation.h"
+#endif
 
 #include <fcntl.h>
+#include <initializer_list>
 #include <glib/gstdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -31,6 +41,7 @@ struct Shell {
   bool files_ready = false;
   bool preferences_valid = false;
   bool window_touched = false;
+  bool restore_size_on_unmaximize = false;
   std::vector<std::function<void()>> ready_callbacks;
   std::string callback;
   std::string team;
@@ -42,6 +53,10 @@ struct Shell {
   bool tray_available = false;
   bool watcher_present = false;
   bool close_to_tray = false;
+  UsqueTrayActivation tray_activation;
+#ifdef USQUE_XDG_ACTIVATION
+  UsqueWaylandActivation wayland_activation;
+#endif
   // One open-file dialog at a time, as on Windows: chain files and config.json
   // share it, and each reports its own busy code.
   bool file_picker_busy = false;
@@ -218,8 +233,12 @@ void tray_command(Shell* self, const char* command) {
       strcmp(command, "disconnectAndExit") == 0 ? quit_finished : nullptr,
       strcmp(command, "disconnectAndExit") == 0 ? self->application : nullptr);
 }
-void show_window(Shell* self) {
+void show_window(Shell* self, const std::string& activation = {}) {
   gtk_widget_show(GTK_WIDGET(self->window));
+#ifdef USQUE_XDG_ACTIVATION
+  if (!activation.empty() && self->wayland_activation.Activate(self->window, activation)) return;
+#endif
+  if (!activation.empty()) gtk_window_set_startup_id(self->window, activation.c_str());
   gtk_window_present(self->window);
 }
 gboolean delete_window(GtkWidget*, GdkEvent*, gpointer data) {
@@ -240,16 +259,17 @@ GVariant* menu_properties(Shell* self, int id) {
   } else {
     const char* key = id == 1 ? "open" : id == 2 ?
         (boolean(self->tray, "connected") ? "disconnect" : "connect") :
-        id == 3 ? "tunnel_label" : id == 4 ? "system_proxy_label" : "disconnect_exit";
+        id == 3 ? "tunnel_label" : id == 4 ? "system_proxy_label" :
+        id == 6 ? "stop_tunnel_hosts" : "disconnect_exit";
     g_variant_builder_add(&properties, "{sv}", "label", g_variant_new_string(string(self->tray, key, "Usque")));
-    bool enabled = id == 1 || id == 5 ||
+    bool enabled = id == 1 || id == 5 || id == 6 ||
         (id == 2 && boolean(self->tray, "connection_enabled")) ||
         (id != 2 && boolean(self->tray, "outputs_enabled") &&
             (id != 3 || boolean(self->tray, "tunnel") || boolean(self->tray, "tunnel_available")) &&
             (id != 4 || boolean(self->tray, "system_proxy") || boolean(self->tray, "system_proxy_available")));
     g_variant_builder_add(&properties, "{sv}", "enabled", g_variant_new_boolean(enabled));
     g_variant_builder_add(&properties, "{sv}", "visible", g_variant_new_boolean(
-        (id != 3 && id != 4) || strlen(string(self->tray, key)) != 0));
+        (id != 3 && id != 4 && id != 6) || strlen(string(self->tray, key)) != 0));
     if (id == 3 || id == 4) {
       g_variant_builder_add(&properties, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
       g_variant_builder_add(&properties, "{sv}", "toggle-state", g_variant_new_int32(
@@ -262,7 +282,7 @@ GVariant* menu_layout(Shell* self, int id, int depth) {
   GVariantBuilder children;
   g_variant_builder_init(&children, G_VARIANT_TYPE("av"));
   if (id == 0 && depth != 0) {
-    for (int child = 1; child <= 5; ++child) {
+    for (int child : {1, 2, 3, 4, 6, 5}) {
       g_variant_builder_add(&children, "v", menu_layout(self, child, 0));
     }
   }
@@ -303,26 +323,41 @@ GVariant* tray_pixmap(Shell* self) {
   return g_variant_builder_end(&images);
 }
 
-bool menu_event(Shell* self, int id, const char* event) {
-  if (id < 0 || id > 5) return false;
+bool menu_event(Shell* self, const char* sender, int id, const char* event) {
+  if (id < 0 || id > 6) return false;
+  const auto now = UsqueTrayActivation::Clock::now();
+  if (id == 0 && strcmp(event, "opened") == 0) self->tray_activation.MenuOpened(sender, now);
+  if (id == 0 && strcmp(event, "closed") == 0) self->tray_activation.MenuClosed(sender, now);
   if (strcmp(event, "clicked") != 0) return true;
-  if (id == 1) show_window(self);
+  auto activation = self->tray_activation.Take(sender, now, UsqueTrayActivation::Action::Menu);
+  if (id == 1) show_window(self, activation);
   if (id == 2 && boolean(self->tray, "connection_enabled")) tray_command(self, "toggle");
   if (id == 3 && boolean(self->tray, "outputs_enabled") &&
       (boolean(self->tray, "tunnel") || boolean(self->tray, "tunnel_available")))
     tray_command(self, "toggleTunnel");
   if (id == 4 && boolean(self->tray, "outputs_enabled")) tray_command(self, "toggleSystemProxy");
   if (id == 5) tray_command(self, "disconnectAndExit");
+  if (id == 6) tray_command(self, "stopTunnelHosts");
   return true;
 }
 
-void dbus_method(GDBusConnection*, const gchar*, const gchar*, const gchar* interface,
+void dbus_method(GDBusConnection*, const gchar* sender, const gchar*, const gchar* interface,
                   const gchar* method, GVariant* args, GDBusMethodInvocation* invocation,
                   gpointer data) {
   auto* self = static_cast<Shell*>(data);
   if (strcmp(interface, "org.kde.StatusNotifierItem") == 0) {
-    if (strcmp(method, "Activate") == 0 || strcmp(method, "SecondaryActivate") == 0 ||
-        strcmp(method, "ContextMenu") == 0) show_window(self);
+    if (strcmp(method, "ProvideXdgActivationToken") == 0) {
+#ifdef GDK_WINDOWING_WAYLAND
+      if (GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(GTK_WIDGET(self->window)))) {
+        const gchar* token;
+        g_variant_get(args, "(&s)", &token);
+        self->tray_activation.Offer(sender, token, UsqueTrayActivation::Clock::now());
+      }
+#endif
+    } else if (strcmp(method, "Activate") == 0 || strcmp(method, "SecondaryActivate") == 0 ||
+               strcmp(method, "ContextMenu") == 0) {
+      show_window(self, self->tray_activation.Take(sender, UsqueTrayActivation::Clock::now()));
+    }
     g_dbus_method_invocation_return_value(invocation, nullptr);
     return;
   }
@@ -336,7 +371,7 @@ void dbus_method(GDBusConnection*, const gchar*, const gchar*, const gchar* inte
   } else if (strcmp(method, "GetGroupProperties") == 0) {
     GVariantBuilder items;
     g_variant_builder_init(&items, G_VARIANT_TYPE("a(ia{sv})"));
-    for (int id = 0; id <= 5; ++id)
+    for (int id = 0; id <= 6; ++id)
       g_variant_builder_add(&items, "(i@a{sv})", id, menu_properties(self, id));
     g_dbus_method_invocation_return_value(invocation, g_variant_new("(@a(ia{sv}))", g_variant_builder_end(&items)));
   } else if (strcmp(method, "AboutToShow") == 0) {
@@ -366,7 +401,7 @@ void dbus_method(GDBusConnection*, const gchar*, const gchar*, const gchar* inte
       const char* name;
       g_variant_get_child(event, 0, "i", &id);
       g_variant_get_child(event, 1, "&s", &name);
-      if (!menu_event(self, id, name)) g_variant_builder_add(&errors, "i", id);
+      if (!menu_event(self, sender, id, name)) g_variant_builder_add(&errors, "i", id);
     }
     g_dbus_method_invocation_return_value(invocation, g_variant_new("(@ai)", g_variant_builder_end(&errors)));
   } else if (strcmp(method, "Event") == 0) {
@@ -374,7 +409,7 @@ void dbus_method(GDBusConnection*, const gchar*, const gchar*, const gchar* inte
     const char* event;
     g_variant_get_child(args, 0, "i", &id);
     g_variant_get_child(args, 1, "&s", &event);
-    menu_event(self, id, event);
+    menu_event(self, sender, id, event);
     g_dbus_method_invocation_return_value(invocation, nullptr);
   } else {
     g_dbus_method_invocation_return_error(invocation, G_DBUS_ERROR,
@@ -408,6 +443,7 @@ GVariant* dbus_property(GDBusConnection*, const gchar*, const gchar*, const gcha
 
 constexpr const char* kTrayXml = R"xml(<node>
 <interface name="org.kde.StatusNotifierItem">
+<method name="ProvideXdgActivationToken"><arg type="s" direction="in"/></method>
 <method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
 <method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
@@ -438,7 +474,10 @@ constexpr const char* kTrayXml = R"xml(<node>
 // host must suspend the preference rather than clear it for the session.
 void publish_availability(Shell* self, bool available) {
   self->tray_available = available;
-  if (!available) show_window(self);
+  if (!available) {
+    self->tray_activation.Clear();
+    show_window(self);
+  }
   g_autoptr(FlValue) value = fl_value_new_map();
   put(value, "available", fl_value_new_bool(available));
   put(value, "close_to_tray", fl_value_new_bool(available && self->close_to_tray));
@@ -677,22 +716,34 @@ void method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     success(call);
   } else if (strcmp(method, "getLinuxServiceState") == 0) {
     read_async(call, [] {
-    g_autoptr(FlValue) record = installation_record();
-    const char* appdir = g_getenv("APPDIR");
-    g_autofree gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
-    const bool appimage_bundle = appdir != nullptr && appdir[0] == '/' &&
-        executable != nullptr &&
-        std::string(executable) == std::string(appdir) + "/usr/lib/usque/usque";
-    FlValue* state = fl_value_new_map();
-    put(state, "installed", fl_value_new_bool(record != nullptr));
-    put(state, "compatible", fl_value_new_bool(compatible_record(record)));
-    const bool installed_appimage = record != nullptr &&
-        strcmp(string(record, "format"), "appimage") == 0 &&
-        trusted_file("/usr/lib/usque/usque-update", true);
-    put(state, "can_install", fl_value_new_bool(appimage_bundle &&
-        (record == nullptr || (installed_appimage && !compatible_record(record)))));
-    put(state, "can_repair", fl_value_new_bool(record != nullptr && trusted_file("/usr/lib/usque/usque-update", true)));
-    return state;
+      g_autoptr(FlValue) record = installation_record();
+      const char* appdir = g_getenv("APPDIR");
+      g_autofree gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+      const bool appimage_bundle = appdir != nullptr && appdir[0] == '/' &&
+          executable != nullptr &&
+          std::string(executable) == std::string(appdir) + "/usr/lib/usque/usque";
+      FlValue* state = fl_value_new_map();
+      // Observations only. Existence of a socket is not an authenticated
+      // connection, and failed metadata reads are not evidence of absence.
+      struct stat metadata {};
+      const bool ostree = lstat("/run/ostree-booted", &metadata) == 0;
+      put(state, "ostree", fl_value_new_bool(ostree));
+      if (lstat("/run/usque", &metadata) != 0) {
+        if (errno == ENOENT) put(state, "runtime_missing", fl_value_new_bool(true));
+      } else if (S_ISDIR(metadata.st_mode) && metadata.st_uid == 0 &&
+                 (metadata.st_mode & 0022) == 0 &&
+                 lstat("/run/usque/agent.sock", &metadata) != 0 && errno == ENOENT) {
+        put(state, "socket_missing", fl_value_new_bool(true));
+      }
+      const bool compatible = compatible_record(record);
+      const bool can_repair = record != nullptr && trusted_file("/usr/lib/usque/usque-update", true);
+      const bool installed_appimage = can_repair && strcmp(string(record, "format"), "appimage") == 0;
+      put(state, "installed", fl_value_new_bool(record != nullptr));
+      put(state, "compatible", fl_value_new_bool(compatible));
+      put(state, "can_install", fl_value_new_bool(!ostree && appimage_bundle &&
+          (record == nullptr || (installed_appimage && !compatible))));
+      put(state, "can_repair", fl_value_new_bool(can_repair));
+      return state;
     });
   } else if (strcmp(method, "linuxEngineExecutable") == 0) {
     read_async(call, [] {
@@ -829,7 +880,14 @@ void method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   }
 }
 
-gboolean window_state(GtkWidget* widget, GdkEvent*, gpointer data) {
+void restore_window_size(Shell* self) {
+  const int width = g_key_file_get_integer(self->preferences, "Window", "width", nullptr);
+  const int height = g_key_file_get_integer(self->preferences, "Window", "height", nullptr);
+  if (width >= 480 && width <= 7680 && height >= 360 && height <= 4320)
+    gtk_window_resize(self->window, width, height);
+}
+
+gboolean window_state(GtkWidget* widget, GdkEvent* event, gpointer data) {
   auto* self = static_cast<Shell*>(data);
   if (!self->files_ready) {
     int width, height; gtk_window_get_size(self->window, &width, &height);
@@ -838,8 +896,21 @@ gboolean window_state(GtkWidget* widget, GdkEvent*, gpointer data) {
     return FALSE;
   }
   const bool maximized = gtk_window_is_maximized(GTK_WINDOW(widget));
+  // On Wayland the configure event can already carry the maximized size
+  // before GtkWindow has processed the matching state transition.
+  GdkWindow* window = gtk_widget_get_window(widget);
+  if (window && maximized != ((gdk_window_get_state(window) & GDK_WINDOW_STATE_MAXIMIZED) != 0))
+    return FALSE;
+  if (self->restore_size_on_unmaximize && !maximized && event &&
+      event->type == GDK_WINDOW_STATE &&
+      (event->window_state.changed_mask & GDK_WINDOW_STATE_MAXIMIZED)) {
+    // An initially maximized GTK window can include the decoration extents
+    // in its first restored allocation. Reapply the saved client size once.
+    self->restore_size_on_unmaximize = false;
+    restore_window_size(self);
+  }
   g_key_file_set_boolean(self->preferences, "Window", "maximized", maximized);
-  if (!maximized) {
+  if (!maximized && (!event || event->type == GDK_CONFIGURE)) {
     int width, height;
     gtk_window_get_size(self->window, &width, &height);
     g_key_file_set_integer(self->preferences, "Window", "width", width);
@@ -872,11 +943,11 @@ void load_shell_files(Shell* self) {
         self->close_to_tray = files->valid && g_key_file_get_boolean(self->preferences, "Window", "close-to-tray", nullptr);
         self->files_ready = true;
         if (!self->window_touched) {
-          int width = g_key_file_get_integer(self->preferences, "Window", "width", nullptr);
-          int height = g_key_file_get_integer(self->preferences, "Window", "height", nullptr);
-          if (width >= 480 && width <= 7680 && height >= 360 && height <= 4320)
-            gtk_window_resize(self->window, width, height);
-          if (g_key_file_get_boolean(self->preferences, "Window", "maximized", nullptr)) gtk_window_maximize(self->window);
+          restore_window_size(self);
+          if (g_key_file_get_boolean(self->preferences, "Window", "maximized", nullptr)) {
+            self->restore_size_on_unmaximize = true;
+            gtk_window_maximize(self->window);
+          }
         } else window_state(GTK_WIDGET(self->window), nullptr, self);
         usque_startup_mark(1, !files->valid);
         auto callbacks = std::move(self->ready_callbacks);
@@ -930,6 +1001,9 @@ void usque_register_desktop_shell(GtkApplication* application, GtkWindow* window
   shell = new Shell {};
   shell->application = application;
   shell->window = window;
+#ifdef USQUE_XDG_ACTIVATION
+  shell->wayland_activation.Watch(window);
+#endif
   shell->directory = std::string(g_get_user_config_dir()) + "/usque";
   shell->preferences = g_key_file_new();
   shell->preferences_writer = std::make_unique<UsquePreferencesWriter>(
@@ -937,7 +1011,7 @@ void usque_register_desktop_shell(GtkApplication* application, GtkWindow* window
   // Window positioning belongs to the compositor on Wayland. GTK restores size
   // and maximization on both systems without moving windows to absent monitors.
   g_signal_connect(window, "configure-event", G_CALLBACK(window_state), shell);
-  g_signal_connect(window, "window-state-event", G_CALLBACK(window_state), shell);
+  g_signal_connect_after(window, "window-state-event", G_CALLBACK(window_state), shell);
   g_signal_connect(window, "delete-event", G_CALLBACK(delete_window), shell);
   for (const char* signal : {"button-press-event", "key-press-event"}) {
     g_signal_connect(window, signal, G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer data) -> gboolean {

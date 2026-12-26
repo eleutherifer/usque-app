@@ -17,7 +17,33 @@ internal object ChainProfileFields {
     fun custom(profile: JSONObject): Boolean =
         profile.optJSONObject("chain_exit")?.let { it.optString("source") != "vpn_gate" } == true
 
+    fun regionEnabled(profile: JSONObject): Boolean =
+        profile.optJSONObject("exit_region")?.optBoolean("enabled") == true
+
+    fun runtimeDataPlane(profile: JSONObject): String =
+        if (regionEnabled(profile)) "connect_ip" else profile.optString("data_plane", "connect_ip")
+
     fun selection(profile: JSONObject): String? {
+        // A previous settings receipt cannot authorize a different region,
+        // helper revision or access path after a failed handoff.
+        if (regionEnabled(profile)) {
+            val region = profile.getJSONObject("exit_region")
+            val node = region.optJSONObject("node")
+            val custom = region.optJSONObject("custom")
+            return JSONArray()
+                .put("exit_region")
+                .put(region.optString("country"))
+                .put(region.optBoolean("direct"))
+                .put(node?.optString("server_id"))
+                .put(node?.optString("config_sha256"))
+                .put(custom?.optString("source"))
+                .put(custom?.optString("profile_id"))
+                .put(custom?.optString("revision"))
+                .put(custom?.opt("proton_server_id"))
+                .put(custom?.optJSONObject("endpoint_override")?.optString("host"))
+                .put(custom?.optJSONObject("endpoint_override")?.optInt("port"))
+                .toString()
+        }
         val chain = profile.optJSONObject("chain_exit")
         return if (chain != null && chain.optString("source") != "vpn_gate") {
             listOf(
@@ -37,6 +63,9 @@ internal object ChainProfileFields {
                 "vpn_gate",
                 selected?.optString("server_id"),
                 selected?.optString("config_sha256"),
+                // Recovery inside one country may use another node, but a
+                // different country is a different exit.
+                gate.optString("country"),
             ).joinToString("|")
         }
     }

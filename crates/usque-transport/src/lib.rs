@@ -22,8 +22,11 @@ mod encrypted_dns;
 mod endpoint_preset;
 mod endpoint_race;
 mod endpoint_subscription;
+mod exit_region;
 mod feature_flags;
 mod final_dns;
+pub use exit_region::RegionError;
+mod gate_selection;
 mod geo_direct;
 mod h2;
 mod h3;
@@ -55,6 +58,7 @@ mod recovery_policy;
 mod relay;
 mod routing_reject;
 mod rustls_provider;
+pub use rustls_provider::webpki_client_config;
 mod socket;
 mod socks5;
 mod split_dns;
@@ -82,6 +86,8 @@ pub use transport_performance::{
 };
 mod udp_io;
 mod udp_options;
+#[cfg(test)]
+mod udp_ready_tests;
 mod vpngate;
 
 #[cfg(any(test, feature = "fault-injection"))]
@@ -100,6 +106,11 @@ pub use diagnostic_probe::{
     probe_subscription_endpoint,
 };
 pub use direct_diagnostics::DirectGatewaySnapshot;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub use direct_gateway::restricted::{
+    IngressBinding, IngressError, RestrictedDevice, run_restricted_ingress,
+    run_restricted_ingress_with_ready,
+};
 pub use encrypted_dns::{DirectDnsError, DirectDnsQueryContext, DirectDnsResolver};
 pub use endpoint_race::excludes_dns_server as excludes_automatic_endpoint_dns_server;
 pub use endpoint_subscription::{
@@ -108,6 +119,7 @@ pub use endpoint_subscription::{
 pub use feature_flags::{
     ENCRYPTED_DIRECT_DNS_ENABLED, NetworkFeatureFlags, PRODUCTION_NETWORK_FEATURES,
 };
+pub use gate_selection::{CountrySelection, GateSelection};
 pub use geo_direct::{
     GeoDirectClassifier, GeoDirectPolicy, GeoRoute, PreparedRoutingUpdate, RoutingUpdateError,
 };
@@ -118,7 +130,7 @@ pub use h3::{
     H3Driver, H3MigrationHandle, H3MigrationResult, H3ReceiveHalf, H3SendHalf, H3Tunnel, connect_h3,
 };
 pub use http_proxy::HttpProxyRuntime;
-pub use internal_network::{InternalNetwork, SubscriptionFetchError};
+pub use internal_network::{InternalNetwork, SubscriptionFetchError, TunnelEdgeUdp};
 #[cfg(feature = "wireguard")]
 pub mod proton_vpn;
 pub use l4::performance::{TunWriteObserver, TunWriteSample};
@@ -149,7 +161,7 @@ pub use split_dns::{SPLIT_DNS_IPV4, SPLIT_DNS_IPV6};
 pub use split_dns::{resolve_endpoint_preset_aaaa, resolve_physical_host};
 pub use telemetry::{
     CONNECTION_TIMELINE_CAPACITY, ConnectionEvent, ConnectionEventPath, ConnectionEventType,
-    ConnectionMetrics, ConnectionTelemetry, ConnectionTimelineSnapshot,
+    ConnectionMetrics, ConnectionTelemetry, ConnectionTimelineSnapshot, RegionProgress, RegionSink,
 };
 pub use udp_io::{
     PooledUdpBuffer, ReceivedDatagram, RecvBatch, SendDatagram, UDP_RECEIVE_SLOT_SIZE,

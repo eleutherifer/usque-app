@@ -119,27 +119,34 @@ impl FinalDohResolver {
             ),
         }))
     }
-    pub(crate) fn new(
+
+    pub(crate) fn for_families(
+        families: crate::l4::TunnelFamilies,
         dialer: Arc<dyn crate::tcp::TcpDialer>,
         protector: Arc<dyn SocketProtector>,
         quality: NetworkQualityTelemetry,
         cancellation: &CancellationToken,
         budget: Arc<crate::l4::BufferBudget>,
     ) -> Result<Arc<Self>, DirectDnsError> {
+        let bootstrap_ips: Vec<IpAddr> = [
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "1.0.0.1",
+            "2606:4700:4700::1001",
+        ]
+        .into_iter()
+        .map(|ip| ip.parse::<IpAddr>().expect("constant bootstrap IP"))
+        .filter(|ip| families.contains(*ip))
+        .collect();
+        if bootstrap_ips.is_empty() {
+            return Err(DirectDnsError::InvalidConfiguration);
+        }
         let settings = DirectDnsSettings {
             mode: ConfigMode::Doh,
             server_name: "cloudflare-dns.com".into(),
             doh_path: "/dns-query".into(),
             port: 443,
-            bootstrap_ips: [
-                "1.1.1.1",
-                "2606:4700:4700::1111",
-                "1.0.0.1",
-                "2606:4700:4700::1001",
-            ]
-            .into_iter()
-            .map(|ip| ip.parse().expect("constant bootstrap IP"))
-            .collect(),
+            bootstrap_ips,
         };
         Self::with_settings(settings, dialer, protector, quality, cancellation, budget)
     }
@@ -247,7 +254,7 @@ pub enum DirectDnsError {
 }
 
 impl DirectDnsError {
-    fn quality_reason(self) -> DirectDnsReasonCode {
+    pub(crate) fn quality_reason(self) -> DirectDnsReasonCode {
         match self {
             Self::Timeout => DirectDnsReasonCode::Timeout,
             Self::NetworkChanged => DirectDnsReasonCode::NetworkChanged,
@@ -349,18 +356,16 @@ impl DirectDnsResolver {
         match self {
             Self::PhysicalSystem(resolver) => {
                 let deadline = context.deadline.min(Instant::now() + QUERY_TIMEOUT);
-                timeout_at(
-                    deadline,
-                    physical_wire_query(
-                        resolver.protector.as_ref(),
-                        &wire_query,
-                        context.network_generation,
-                    ),
+                physical_wire_query(
+                    resolver.protector.as_ref(),
+                    &wire_query,
+                    DirectDnsQueryContext {
+                        deadline,
+                        ..context
+                    },
                 )
                 .await
-                .map_err(|_| DirectDnsError::Timeout)?
                 .map(Bytes::from)
-                .map_err(|_| DirectDnsError::QueryFailed)
             }
             Self::Doh(resolver) => resolver.inner.query(wire_query, context).await,
             Self::Dot(resolver) => resolver.inner.query(wire_query, context).await,
@@ -433,6 +438,7 @@ struct EncryptedResolver {
     // connections and Happy Eyeballs losers. Pending cleanup cannot exceed 4.
     socket_permits: Arc<Semaphore>,
     changed: Arc<Notify>,
+    first_query: Arc<Notify>,
     monitor: StdMutex<Option<AbortOnDropHandle<()>>>,
 }
 
@@ -623,25 +629,31 @@ impl EncryptedResolver {
             dot_permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             socket_permits: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
             changed: Arc::new(Notify::new()),
+            first_query: Arc::new(Notify::new()),
             monitor: StdMutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
         let stop = inner.lifetime.clone();
+        let first_query = Arc::clone(&inner.first_query);
         let monitor = tokio::spawn(async move {
-            let mut tick = interval(GENERATION_POLL_INTERVAL);
-            tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => {
-                        if let Some(inner) = weak.upgrade() { inner.clear_idle_pool(true); }
-                        break;
-                    },
-                    _ = tick.tick() => {
-                        let Some(inner) = weak.upgrade() else { break; };
-                        inner.sync_generation();
-                        inner.clear_idle_pool(false);
-                    }
+            // Before the first query there is no in-flight work or pooled socket to retire.
+            // Once started, keep polling even between queries to expire idle connections.
+            let poll_pool = async {
+                first_query.notified().await;
+                let mut tick = interval(GENERATION_POLL_INTERVAL);
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tick.tick().await;
+                    let Some(inner) = weak.upgrade() else { break };
+                    inner.sync_generation();
+                    inner.clear_idle_pool(false);
                 }
+            };
+            tokio::select! {
+                _ = stop.cancelled() => {
+                    if let Some(inner) = weak.upgrade() { inner.clear_idle_pool(true); }
+                }
+                _ = poll_pool => {}
             }
         });
         *inner
@@ -796,6 +808,9 @@ impl EncryptedResolver {
         let result = async {
             validate_dns_query(&query).map_err(|_| DirectDnsError::InvalidQuery)?;
             let epoch = self.query_epoch(context)?;
+            // query_epoch synchronizes even if the monitor has never run. notify_one
+            // retains a permit if this query arrives before the monitor is polled.
+            self.first_query.notify_one();
             #[cfg(any(test, feature = "fault-injection"))]
             if self.quality.take_fault(crate::fault_injection::FaultPoint::DnsPool).is_some() {
                 epoch.cancel();
@@ -1787,6 +1802,9 @@ impl SocketProtector for ConfiguredDnsProtector {
     ) -> Option<tokio::sync::watch::Receiver<crate::socket::PhysicalNetworkSnapshot>> {
         self.protector.subscribe_physical_network()
     }
+    fn subscribe_network_generation(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.protector.subscribe_network_generation()
+    }
     fn protect(&self, socket: SocketHandle) -> Result<(), String> {
         self.protector.protect(socket)
     }
@@ -1845,6 +1863,16 @@ impl SocketProtector for ConfiguredDnsProtector {
     ) -> Result<(), String> {
         self.protector
             .authorize_endpoint_preset_candidates(host, candidates, expected_generation)
+            .await
+    }
+    async fn authorize_region_preset_candidates(
+        &self,
+        host: &str,
+        candidates: &[SocketAddr],
+        generation: u64,
+    ) -> Result<(), String> {
+        self.protector
+            .authorize_region_preset_candidates(host, candidates, generation)
             .await
     }
     async fn resolve_endpoint_hostname(
@@ -1912,6 +1940,9 @@ impl SocketProtector for ConfiguredDnsProtector {
     }
     fn endpoint_family_available(&self, endpoint: SocketAddr) -> Option<bool> {
         self.protector.endpoint_family_available(endpoint)
+    }
+    fn region_ipv6_available(&self) -> bool {
+        self.protector.region_ipv6_available()
     }
     fn network_generation(&self) -> Option<u64> {
         self.protector.network_generation()

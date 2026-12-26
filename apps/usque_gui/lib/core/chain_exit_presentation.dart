@@ -6,13 +6,24 @@ import 'app_strings.dart';
 import 'chain_home_status.dart';
 import 'chain_strings.dart';
 
-/// What the chain proxy uses: a VPN Gate node or a configuration name.
-/// [id] identifies a configuration, and keeps a saved VPN Gate choice
-/// readable before its node resolves.
+/// What the chain proxy uses: a VPN Gate node, any VPN Gate node of a
+/// [country], or a configuration name. A Proton account adds the [country] and
+/// [city] of its server, or [automatic] while that is still open. [id]
+/// identifies a configuration, and keeps a saved VPN Gate node readable before
+/// it resolves.
 @immutable
 class ChainSelection {
-  const ChainSelection({this.server, this.name, this.id});
+  const ChainSelection({
+    this.server,
+    this.country,
+    this.city,
+    this.automatic = false,
+    this.name,
+    this.id,
+  });
   final VpnGateServer? server;
+  final String? country, city;
+  final bool automatic;
   final String? name;
   final String? id;
 
@@ -20,16 +31,19 @@ class ChainSelection {
   bool operator ==(Object other) =>
       other is ChainSelection &&
       server == other.server &&
+      country == other.country &&
+      city == other.city &&
+      automatic == other.automatic &&
       name == other.name &&
       id == other.id;
 
   @override
-  int get hashCode => Object.hash(server, name, id);
+  int get hashCode => Object.hash(server, country, city, automatic, name, id);
 }
 
 /// One reading of the chain proxy shared by Home and the Proxy page.
 ///
-/// The status comes from [ChainHomeStatus], so the text beside the switch
+/// The status comes from [ChainHomeStatus], so the text on the Proxy page
 /// always agrees with the connection ring. An enabled chain whose session
 /// reports no chain stage makes no claim, as on Home.
 @immutable
@@ -45,10 +59,13 @@ class ChainExitPresentation {
     required this.tone,
   });
 
+  /// With [planned], a saved choice that differs from the exit the engine
+  /// still reports takes its place until the new session is up.
   factory ChainExitPresentation.of({
     required UsqueProfile profile,
     required EngineSnapshot snapshot,
     ChainSelection? saved,
+    bool planned = false,
   }) {
     final chain = snapshot.chainExit;
     final gate = snapshot.vpnGate;
@@ -59,20 +76,37 @@ class ChainExitPresentation {
       gateStage: gate.stage,
       hasCurrentProfile: chain.currentProfile != null,
       hasGateServer: gate.server != null,
+      warpStage: chain.warpStage ?? gate.warpStage,
+      failureSource: chain.failureSource,
     );
     final session =
         home.showChainRow && snapshot.phase != ConnectionPhase.disconnected;
-    final current = session ? chain.currentProfile : null;
-    final server = session && current == null ? gate.server : null;
+    final reported =
+        session &&
+        (!planned ||
+            snapshot.isConnected ||
+            !_replaced(profile, chain.currentProfile, gate.server));
+    final current = reported ? chain.currentProfile : null;
+    final server = reported && current == null ? gate.server : null;
     final source =
         current?.source ??
         (server != null ? ChainSource.vpnGate : profile.chainSource);
     final live = current != null || server != null;
     final savedKey = live ? null : savedSelectionKey(profile);
+    final country = !live && source == ChainSource.vpnGate
+        ? profile.vpnGate.country
+        : '';
     final selection = current != null
-        ? ChainSelection(name: current.name, id: current.id)
+        ? ChainSelection(
+            name: current.name,
+            id: current.id,
+            country: chain.currentNode?.country,
+            city: chain.currentNode?.city,
+          )
         : server != null
         ? ChainSelection(server: server)
+        : country.isNotEmpty
+        ? ChainSelection(country: country)
         : savedKey == null
         ? null
         : saved ??
@@ -80,7 +114,7 @@ class ChainExitPresentation {
                   ? ChainSelection(id: profile.vpnGate.serverId)
                   : null);
     final (String? key, bool catalog, StatusTone tone) = home.showChainRow
-        ? (home.labelKey, home.chainCatalog, home.tone)
+        ? (home.overallKey, home.chainCatalog, home.tone)
         : profile.chainEnabled
         ? (null, true, StatusTone.neutral)
         : ('disabled', true, StatusTone.neutral);
@@ -96,8 +130,26 @@ class ChainExitPresentation {
     );
   }
 
+  static bool _replaced(
+    UsqueProfile profile,
+    ChainProfileSummary? current,
+    VpnGateServer? server,
+  ) {
+    if (current != null) {
+      final saved = profile.chainExit?.profileId;
+      return current.source != profile.chainSource ||
+          saved != null && saved != current.id;
+    }
+    if (server == null) return false;
+    final gate = profile.vpnGate;
+    return profile.chainSource != ChainSource.vpnGate ||
+        gate.country.isNotEmpty && gate.country != server.countryCode ||
+        gate.hasSelection && !server.matches(gate);
+  }
+
   /// Identifies the stored choice for a one-time lookup, or null when the
-  /// chain proxy has nothing saved for its configured source.
+  /// chain proxy has nothing saved for its configured source. A VPN Gate
+  /// country needs no lookup.
   static String? savedSelectionKey(UsqueProfile profile) {
     final source = profile.chainSource;
     if (source == ChainSource.vpnGate) {
@@ -108,7 +160,12 @@ class ChainExitPresentation {
     }
     final exit = profile.chainExit;
     final id = exit?.source == source ? exit?.profileId : null;
-    return id == null ? null : '${source.wire}:$id:${exit?.revision ?? ''}';
+    if (id == null) return null;
+    final key = '${source.wire}:$id:${exit?.revision ?? ''}';
+    // A Proton account can keep its revision while its server changes.
+    return source == ChainSource.protonVpn
+        ? '$key:${exit?.protonServerId ?? '-'}'
+        : key;
   }
 
   final bool enabled;

@@ -1,5 +1,6 @@
 //! Public directory validation and pinned VPN Gate selection. Downloaded
 //! configuration bytes remain in the engine; UI responses contain metadata.
+pub mod country;
 mod download;
 mod favorites;
 mod pool;
@@ -69,10 +70,23 @@ pub struct VpnGateSettings {
     pub enabled: bool,
     #[serde(default)]
     pub selection: Option<Selection>,
+    /// Any working node in this country. Excludes `selection`, which pins one
+    /// server and configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
 }
 impl VpnGateSettings {
+    pub fn configured(&self) -> bool {
+        self.selection.is_some() || self.country.is_some()
+    }
     pub fn validate(&self) -> Result<(), DirectoryError> {
-        if self.enabled && self.selection.is_none() {
+        if self.enabled && !self.configured()
+            || self.selection.is_some() && self.country.is_some()
+            || self
+                .country
+                .as_deref()
+                .is_some_and(|code| !valid_country(code))
+        {
             return Err(DirectoryError::StaleSelection);
         }
         if let Some(selection) = &self.selection
@@ -121,6 +135,16 @@ pub enum GateStage {
     Error,
 }
 
+/// The step that failed in this attempt, retained after the chain stops.
+/// ProxyNode describes the hop attempted over WARP, not proof of a faulty peer.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateFailureSource {
+    Warp,
+    ProxyNode,
+    Local,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GateFailure {
@@ -131,12 +155,29 @@ pub enum GateFailure {
     AddressChanged,
     Protocol,
     Cleanup,
+    /// The selected country has no usable node, even in a current list.
+    NoNodes,
+    /// No list has been downloaded and it cannot be fetched now.
+    DirectoryUnavailable,
+    /// The chosen node did not connect while its startup retries lasted.
+    Unreachable,
     Proton(crate::proton_vpn::ConnectionFailure),
 }
 impl GateFailure {
+    /// The terminal form of a retryable failure, once its retries are used up.
+    pub fn exhausted(self) -> Self {
+        match self {
+            Self::Proton(failure) => Self::Proton(failure.exhausted()),
+            reason if reason.retryable() => Self::Unreachable,
+            reason => reason,
+        }
+    }
+
     pub fn retryable(self) -> bool {
-        matches!(self, Self::Transport | Self::AddressChanged)
-            || matches!(self, Self::Proton(failure) if failure.retryable())
+        matches!(
+            self,
+            Self::Transport | Self::AddressChanged | Self::DirectoryUnavailable
+        ) || matches!(self, Self::Proton(failure) if failure.retryable())
     }
 }
 
@@ -153,10 +194,15 @@ pub struct GateStatus {
     pub current_server: Option<ServerSummary>,
     pub network: Option<FinalNetworkParameters>,
     pub failure: Option<GateFailure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_source: Option<GateFailureSource>,
     #[serde(default)]
     pub warp_stage: Option<String>,
     #[serde(default)]
     pub current_profile: Option<Box<crate::chain_exit::ChainProfileSummary>>,
+    /// The Proton server in use, which an automatic choice only knows now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_node: Option<Box<crate::proton_vpn::NodeLocation>>,
     #[serde(default)]
     pub dns_unavailable: bool,
     #[serde(default)]
@@ -169,6 +215,34 @@ pub struct GateStatus {
     pub candidate_count: u32,
     #[serde(default)]
     pub attempt_failures: Vec<GateFailure>,
+}
+
+impl GateStatus {
+    /// Resolve the step before cancellation changes the underlay state. A
+    /// generic error or a disconnected WARP snapshot cannot identify a hop.
+    pub fn failure_source_for_attempt(&self) -> Option<GateFailureSource> {
+        if self.failure_source.is_some()
+            || matches!(self.stage, GateStage::Disabled | GateStage::Error)
+        {
+            return self.failure_source;
+        }
+        match (self.stage, self.warp_stage.as_deref()) {
+            (_, Some("error" | "connecting" | "reconnecting")) => Some(GateFailureSource::Warp),
+            (
+                GateStage::ConnectingServer | GateStage::Negotiating | GateStage::Reconnecting,
+                Some("connected"),
+            ) => Some(GateFailureSource::ProxyNode),
+            (GateStage::ConfiguringNetwork, Some("connected")) => Some(GateFailureSource::Local),
+            _ => None,
+        }
+    }
+
+    /// Keep failure attribution separate from the live state during teardown.
+    pub fn mark_error(&mut self, reason: GateFailure, source: Option<GateFailureSource>) {
+        self.failure_source = source.or(self.failure_source);
+        self.stage = GateStage::Error;
+        self.failure = Some(reason);
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -221,6 +295,9 @@ pub struct CountrySummary {
     pub country_code: Option<String>,
     pub country_name: Option<String>,
     pub server_count: usize,
+    /// Eligible public helpers across all pages, before the dial budget.
+    #[serde(default)]
+    pub verified_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -355,6 +432,7 @@ impl Catalogue {
                     country_code: server.country_code.clone(),
                     country_name: server.country_name.clone(),
                     server_count: 0,
+                    verified_count: 0,
                 });
             country.server_count += 1;
         }
@@ -488,14 +566,13 @@ fn validate_server_metadata(server: &WireServer) -> Result<IpAddr, DirectoryErro
     if server.id != expected_id {
         return Err(invalid);
     }
-    if server.country_code.as_ref().is_some_and(|s| {
-        s.len() != 2
-            || !s.bytes().all(|c| c.is_ascii_uppercase())
-            || matches!(s.as_str(), "XX" | "ZZ")
-    }) || server
-        .country_name
-        .as_ref()
-        .is_some_and(|s| s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control))
+    if server
+        .country_code
+        .as_deref()
+        .is_some_and(|code| !valid_country(code))
+        || server.country_name.as_ref().is_some_and(|s| {
+            s.trim().is_empty() || s.len() > 256 || s.chars().any(char::is_control)
+        })
         || [
             server.score,
             server.ping_ms,
@@ -534,6 +611,9 @@ fn server_summary(
     }
 }
 
+fn valid_country(code: &str) -> bool {
+    code.len() == 2 && code.bytes().all(|c| c.is_ascii_uppercase()) && !matches!(code, "XX" | "ZZ")
+}
 pub fn valid_hash(value: &str) -> bool {
     value.len() == 64
         && value
@@ -562,6 +642,40 @@ struct CacheRecord {
 pub struct CatalogueStore {
     directory: PathBuf,
 }
+pub(crate) fn clear_catalogue(root: &Path) -> std::io::Result<()> {
+    let _writer = favorites::STORE_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use crate::storage::{cache_directory_exists, clear_cache_files};
+    let dir = CatalogueStore::new(root).directory;
+    if !cache_directory_exists(&dir)? {
+        return Ok(());
+    }
+    for category in ["selected", "prepared", "preparing", "objects"] {
+        clear_cache_files(&dir.join(category), |name| owned_node_file(category, name))?;
+    }
+    clear_cache_files(&dir, |name| {
+        matches!(
+            name,
+            "directory.json" | "pool-cache.json" | "favorites.json"
+        )
+    })
+}
+
+fn owned_node_file(category: &str, name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    match category {
+        "objects" => valid_hash(stem),
+        "preparing" => uuid::Uuid::parse_str(stem).is_ok(),
+        "selected" | "prepared" => stem
+            .split_once('-')
+            .is_some_and(|(id, hash)| valid_hash(id) && valid_hash(hash)),
+        _ => false,
+    }
+}
+
 impl CatalogueStore {
     pub fn new(cache_directory: &Path) -> Self {
         Self {

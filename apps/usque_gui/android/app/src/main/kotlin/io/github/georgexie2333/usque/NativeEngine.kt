@@ -185,8 +185,8 @@ internal object NativeEngine {
         if (libraryLoaded) nativeCancel()
     }
 
-    fun resetProtonSelection() {
-        if (libraryLoaded) nativeResetProtonSelection()
+    fun resetExitSelection() {
+        if (libraryLoaded) nativeResetExitSelection()
     }
 
     fun notifyNetworkChanged(generation: Long) {
@@ -241,26 +241,31 @@ internal object NativeEngine {
         service: UsqueVpnService,
     ): String?
 
-    fun registerConsumerWarp(locale: String): ByteArray? {
+    fun registerConsumerWarp(
+        locale: String,
+        useP384: Boolean,
+    ): ByteArray? {
         if (!libraryLoaded) return null
-        return nativeRegisterConsumerWarp(locale)
+        return nativeRegisterConsumerWarpV2(locale, useP384)
     }
 
     fun registerConsumerWarpWithLicense(
         locale: String,
         licenseKey: String,
+        useP384: Boolean,
     ): ByteArray? {
         if (!libraryLoaded) return null
-        return nativeRegisterConsumerWarpWithLicense(locale, licenseKey)
+        return nativeRegisterConsumerWarpWithLicenseV2(locale, licenseKey, useP384)
     }
 
     fun registerZeroTrustWarp(
         locale: String,
         team: String,
         callbackUri: String,
+        useP384: Boolean,
     ): ByteArray? {
         if (!libraryLoaded) return null
-        return nativeRegisterZeroTrustWarp(locale, team, callbackUri)
+        return nativeRegisterZeroTrustWarpV2(locale, team, callbackUri, useP384)
     }
 
     fun unbindConsumerWarp(warpSecret: ByteArray): Boolean {
@@ -353,7 +358,7 @@ internal object NativeEngine {
 
     private external fun nativeCancel()
 
-    private external fun nativeResetProtonSelection()
+    private external fun nativeResetExitSelection()
 
     private external fun nativeNotifyNetworkChanged(generation: Long)
 
@@ -377,17 +382,22 @@ internal object NativeEngine {
 
     private external fun nativeSnapshot(): String?
 
-    private external fun nativeRegisterConsumerWarp(locale: String): ByteArray?
-
-    private external fun nativeRegisterConsumerWarpWithLicense(
+    private external fun nativeRegisterConsumerWarpV2(
         locale: String,
-        licenseKey: String,
+        useP384: Boolean,
     ): ByteArray?
 
-    private external fun nativeRegisterZeroTrustWarp(
+    private external fun nativeRegisterConsumerWarpWithLicenseV2(
+        locale: String,
+        licenseKey: String,
+        useP384: Boolean,
+    ): ByteArray?
+
+    private external fun nativeRegisterZeroTrustWarpV2(
         locale: String,
         team: String,
         callbackUri: String,
+        useP384: Boolean,
     ): ByteArray?
 
     private external fun nativeUnbindConsumerWarp(warpSecret: ByteArray): Int

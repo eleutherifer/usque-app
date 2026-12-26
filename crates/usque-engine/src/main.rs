@@ -120,7 +120,7 @@ async fn run(
 
     let store = ConfigStore::new(config_path.clone());
     if arguments.validate_only {
-        store.load_or_default()?.validate()?;
+        store.load_read_only_or_default()?;
         return Ok(());
     }
     #[cfg(target_os = "linux")]
@@ -134,7 +134,8 @@ async fn run(
     }
     // Bootstrap diagnostics before reading user configuration. Validate-only
     // stays side-effect free, and invalid configuration still has a local cause.
-    let log_writer = usque_engine::logging::LogWriterFactory::open(&config_path)?;
+    let store = ControlService::desktop_store(store)?;
+    let log_writer = usque_engine::logging::LogWriterFactory::open(store.auxiliary_config_path())?;
     *log_shutdown = Some(LogShutdownGuard(log_writer.clone()));
     let (filter, filter_handle) = tracing_subscriber::reload::Layer::new(
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -149,23 +150,19 @@ async fn run(
         )
         .init();
     install_panic_logging(log_writer);
-    let config = match store.load_or_default() {
+    // Defer migration writes until the service owns its IPC endpoint and has
+    // resolved the cache and recovery paths for this configuration.
+    let config = match store.load_read_only_or_default() {
         Ok(config) => config,
         Err(error) => {
-            tracing::error!(
-                error_code = "ENGINE_CONFIGURATION_LOAD_FAILED",
-                "Engine configuration could not be read"
-            );
+            let error_code = match &error {
+                usque_core::storage::StoreError::Config(_) => "ENGINE_CONFIGURATION_INVALID",
+                _ => "ENGINE_CONFIGURATION_LOAD_FAILED",
+            };
+            tracing::error!(error_code, "Engine configuration could not be read");
             return Err(error.into());
         }
     };
-    if let Err(error) = config.validate() {
-        tracing::error!(
-            error_code = "ENGINE_CONFIGURATION_INVALID",
-            "Engine configuration failed validation"
-        );
-        return Err(error.into());
-    }
     let default_filter = match config.preferences.log_level {
         LogLevel::Error => "error",
         LogLevel::Warn => "warn",
@@ -249,18 +246,19 @@ async fn run(
         let service = Arc::new(service);
         service.start_endpoint_subscription_scheduler();
         let recovery_monitor = tokio::spawn(Arc::clone(&service).run_windows_recovery_monitor());
-        tokio::select! {
-            result = usque_engine::windows_ipc::serve(Arc::clone(&service), pipe_name) => result?,
+        let result = tokio::select! {
+            result = usque_engine::windows_ipc::serve(Arc::clone(&service), pipe_name) => result,
             result = usque_engine::windows_ipc::serve_events(
                 Arc::clone(&service),
                 event_pipe_name,
-            ) => result?,
-            result = tokio::signal::ctrl_c() => result?,
-            result = wait_for_parent_exit(parent_pid) => {
-                result?;
+            ) => result,
+            result = tokio::signal::ctrl_c() => result,
+            result = wait_for_parent_exit(parent_pid) => result.inspect(|_| {
                 info!("desktop UI process exited");
-            },
-        }
+            }),
+        };
+        // A failed listener or parent monitor must still finish frontend and
+        // platform cleanup before propagating its error to the launcher.
         if let Err(error) = service.shutdown().await {
             warn!(%error, "engine shutdown could not fully restore platform state");
         }
@@ -268,6 +266,7 @@ async fn run(
         if let Err(error) = recovery_monitor.await {
             warn!(%error, "Windows recovery monitor stopped unexpectedly");
         }
+        result?;
     }
 
     #[cfg(target_os = "macos")]

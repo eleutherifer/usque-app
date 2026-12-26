@@ -5,8 +5,15 @@ uninstall. User steps are in [Installation and removal](INSTALLATION.md).
 Development-machine limits and isolated test requirements remain in
 [Contributing](../CONTRIBUTING.md#development-machines).
 
-Current recovery journals use schema 7. Schemas 2–6 migrate conservatively;
-older Agents cannot read schema 7. Agent protocol remains 3 and requires an
+Windows release binaries use the static MSVC runtime. This includes the
+Agent invoked during installation, the standalone staged uninstaller, the
+Flutter runner and its plugins. The build and release jobs check the staged PE
+imports for external Visual C++ runtime dependencies. Service runtime fixes
+by rebuilding and redistributing the affected binaries with updated MSVC
+tools. A system-wide redistributable update cannot update a static copy.
+
+Ordinary recovery journals use schema 7. Schemas 2–6 migrate conservatively.
+Agents reject unsupported newer schemas. Agent protocol remains 3 and requires an
 explicit capability for protected tunnel replacement. During HTTP/SOCKS VPN
 settings or account replacement, the Agent journals a separate persistent WFP
 guard before restoring the old operation and retains it until the successor
@@ -14,6 +21,56 @@ commits. An uncertain cleanup or RPC reply cannot authorize an unprotected
 replacement. Explicit disconnect uses the authenticated abort path. Read the
 [protected replacement contract](NETWORK_SETTINGS.md#protected-windows-operation-replacement)
 for direct exceptions, failure handling and validation limits.
+
+## Restricted device recovery
+
+The [Windows application session](DESKTOP_PER_APP.md) uses schema 9 while an
+application ingress is preparing, published or retiring. The record binds
+the operation, managed device generation, packet session, network generation,
+number of direct executables and a fresh nonce. The count and nonce identify
+every address to check. It contains no paths, credentials, PIDs beyond the primary
+owner, packet handles or application lists. It cannot reauthorize traffic.
+The primary journal stays on schema 7 when no additional resources are owned.
+
+Before publishing, the Agent writes the intent, reserves a separate queue,
+installs the dynamic guard, assigns one IPv4 and one IPv6 host address per
+direct executable and verifies readback. The Engine acknowledges a ready
+consumer before selection. On
+retirement the Agent first revokes the queue and its exact socket leases,
+then removes only addresses it created and verifies WFP object removal.
+An Agent restart requires absence of the old addresses on the recorded
+adapter. A surprise power loss can leave a non-present Wintun device with
+a Windows-assigned alias. Only a previous Agent's retiring app record can
+use the offline cleanup path. The GUID, LUID and interface index must be
+unambiguous. The virtual interface must report NotPresent, administrative
+down, unknown media state, zero MTU and none of the app addresses. The
+exact Wintun software device must be listed by Plug and Play and absent
+from its present-device set. The Agent removes only that enumerated node.
+It never reopens the device or writes addresses through a stale LUID.
+Both Plug and Play and IP Helper must confirm removal. An ambiguous
+identity or unverified app cleanup retains the recovery record. Once
+all network effects are gone, the [device-only retirement rules](#agent-startup-device-reuse-and-recovery)
+below still apply.
+A failed app cleanup retries only its matching retiring ingress. The
+same rule applies to a staged secondary adapter. Neither owner can request
+a full tunnel rollback by failing to retire. Finish cleanup with the
+matching Agent before downgrading.
+
+The independent, unexposed secondary-adapter staging path uses schema 8
+only while a secondary device record exists. Schema 8 requires the record,
+and older schemas reject it. The record binds a fresh device GUID to the
+operation, primary device generation and packet session. Creation intent
+precedes the native call. Attachment adds the verified LUID and index.
+Neither number alone proves ownership.
+
+An interrupted operation may only retire that adapter. Recovery cannot
+resume it, pool it as an idle primary or replace a protected tunnel while
+it is present. Unconfirmed removal retains recovery evidence and protection
+for a retry. After confirmed removal the Agent saves schema 7 without the
+secondary record. An older Agent that supports only schema 7 cannot recover
+an outstanding schema 8 record. Use the matching Agent to finish cleanup.
+Schemas 8 and 9 are mutually exclusive. Neither permits replacement or
+reattachment while an additional resource remains.
 
 ## Installer language and contents
 
@@ -102,10 +159,92 @@ The service temporarily changes itself to automatic start before Usque records
 or applies privileged network state. This lets the next boot recover an
 interrupted VPN or system-proxy transaction. At startup it verifies the exact
 adapter identity and the network resources needed for reattachment. A surviving
-tunnel, or a lost Engine lease, gets a 30-second reattachment window. Missing
-resources are recovered instead of being treated as a live tunnel. If no Engine
-returns, the Agent restores Usque network state, changes back to demand start,
-and exits.
+tunnel, or a lost Engine lease, gets a 30-second reattachment window.
+When a live Engine lease ends unexpectedly, the Agent stops the packet
+pump and withdraws application access. An incomplete detach or journal
+write cannot shorten the protection window. The delayed cleanup checks
+the operation and lease epoch. If the pump could not be stopped, a retry on
+an attached pump also requires the exact journal generation at failure.
+Opening or resuming a pump advances that generation.
+
+When the Agent itself restarts, loss of its adapter is insufficient evidence
+that a protected session ended. The Agent checks the recorded Engine PID,
+process creation time against the pre-reconciliation journal timestamp, user
+SID, installed image path and exit state. A live or unreadable owner delays
+orphan cleanup and is checked again after each grace interval. This grants no
+access. The authenticated pipe still enforces signer and ownership checks.
+The Engine reports protection as unverified on pipe loss. Resume checks the
+native adapter, network configuration and policy before exporting new handles.
+Missing resources require protected replacement or explicit disconnect. When
+no Engine remains, normal recovery restores network state, changes back to
+demand start and exits.
+
+Each packet session also owns dynamic WFP filters for TCP and UDP port 53,
+including when Kill Switch is off. Loopback, the exact Wintun interface
+and validated per-socket Engine grants take priority over the physical DNS
+block. LAN exclusions cannot override it. Both physical families are covered
+even with a single-family exit. Startup requires the Base Filtering Engine.
+The dynamic session closes after packet shutdown or on Agent process death.
+It does not turn on a persistent Kill Switch or classify encrypted web traffic.
+
+The ordinary and replacement WFP providers identify the same Windows
+service that owns the recovery journal. A provider or sublayer already
+using a reserved key must match the expected ownership and attributes.
+Before reattachment or relying on the source policy during replacement,
+the Agent reads the provider, sublayer and each journaled filter in one
+read-only transaction. Disabled rules cannot prove protection. Each
+required Application Layer Enforcement (ALE) connection authorization layer
+must have an unconditional block. Replacement and chain protection
+require both address families.
+
+Windows can assign a different sublayer weight when another provider already
+uses the requested weight. The Agent selects a free weight in the same
+write transaction that creates the provider. It tries up to 32 even weights
+starting at `0x7ffe` for the primary sublayer and 32 odd weights starting at
+`0x7ffd` for replacement, in descending order. It stores that choice in the
+persistent provider and verifies the actual sublayer weight before commit.
+Automatic endpoint preparation, tunnel commit and later reattachment all
+use the same recorded weight, even if a higher weight becomes available.
+Older providers without this record still require the original exact weight.
+An invalid record, a mismatch or no available slot fails the operation.
+Cleanup still removes the owned objects when they are disabled.
+
+### Confirming Kill Switch removal
+
+After stopping forwarding and revoking volatile grants, ordinary rollback
+checks the provider, sublayer and filter identities in the deletion transaction.
+It accepts the service-less provider from v0.4.0 for removal only. After commit,
+the Agent verifies metadata removal and reads both ALE authorization layers in
+a new transaction. Even one persistent permit or disabled filter prevents a
+clean result. Dynamic DNS, LAN and socket filters have separate lifetimes.
+During a protected switch, the replacement guard remains in its own namespace
+until commit or authenticated abort.
+
+The Agent checks again before discarding receipts. A failed check keeps the
+operation available for recovery. A recorded deletion with residual rules
+can retry the original keys under the same recovery operation after all
+leases have ended. Ownership conflicts and unreadable policy never authorize
+broader deletion. The Engine applies the same cleanup checks to hot TUN
+detach and ordinary disconnect. It can retain an idle managed adapter.
+
+Startup, admission and idle exit also check for policy without a matching
+transaction. A missing or clean journal alone cannot authorize deletion.
+If the Agent cannot establish absence, it withholds a clean reply and normal
+idle exit, preserves the service start mode and reports blocked recovery.
+An administrator must use the existing maintenance path for unowned rules.
+Keep the journal. A later state request can verify that repair completed
+without changing any filters. A pure proxy session does not start the Agent
+for inspection.
+
+Deep diagnostics use only a running Agent. They distinguish residual policy
+from disabled rules and unknown state. A verified residual takes priority
+over a saved proxy-only preference. No raw WFP records, addresses, executable
+paths or filter identifiers are included in these observations.
+
+Windows distinguishes [persistent and boot-time filters](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management).
+Persistent policy is loaded by the Base Filtering Engine (BFE). Usque
+does not install boot-time filters or promise protection before BFE
+initialization. An application grant never survives a reboot.
 
 On confirmed shutdown/restart the Agent stops admitting operations, stops packet
 forwarding, and restores network state within a 30-second service preshutdown
@@ -122,14 +261,57 @@ attempt, before DNS or VPN startup. It never recovers an active session or anoth
 user's transaction. Failed or timed-out recovery does not start a new tunnel;
 the journal is retained and the app displays a recovery-specific error. Older
 Agents without device-reuse capability require a matching application/Agent
-update; new TUN requests cannot fall back to the old per-connection device path. Do not delete the
-recovery journal to bypass an error.
+update. New TUN requests cannot fall back to the old per-connection device
+path. Do not delete the recovery journal to bypass an error.
+
+### Wintun retirement after a long session
+
+One worker owns the Wintun session. It validates the IP version and declared
+length before allocating a send record, checks for shutdown within a batch
+and stops the application return queue before closing the session. If a
+packet was just injected, the worker holds the inactive session for the
+remainder of a 100 ms quiet interval. The Agent joins it before reusing the
+device or dropping the packet policy. This short interval limits overlap
+with asynchronous network buffer returns. Wintun exposes no completion
+barrier for those returns, so elapsed time cannot establish driver health.
+
+Windows can finish removing the Wintun PnP instance while the exact
+interface remains in `GetIfTable2`. On Windows 11 build 26300.9457 this
+also occurred with a bare adapter after the Windows Network Setup Service
+(`NetSetupSvc`) stopped on idle. Starting that service on demand cleared the
+rows without opening another adapter. A successful device uninstall, absent
+IPv4 and IPv6 bindings, or a down interface with unknown media state cannot
+establish that retirement is complete.
+
+During removal and recovery the Agent first allows two seconds for normal
+cleanup. If the exact PnP instance is absent and the journaled interface
+still matches, the Agent checks the local `NetSetupSvc` status. It can request
+one [demand start](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-startservicew)
+per pass when the service is stopped. It never stops the service, changes
+its configuration or reopens Wintun. Service startup alone cannot clear a
+receipt. Both the interface and the PnP instance must disappear within the
+existing confirmation process. If Windows cannot finish cleanup, the Agent
+retains the receipt for recovery. Passive diagnostics never start the service.
+
+The active tunnel pipe can close before an intentional disconnect completes.
+Its 30-second reattachment timer ends early only when the Agent has verified
+network cleanup and durably recorded device retirement or a pending device
+removal that permits service exit. The next startup checks any pending device
+before accepting a new session. Pipe traffic alone cannot shorten or extend
+the timer. Unconfirmed network cleanup retains the normal recovery rules.
 
 Established CONNECT-IP reconnects reuse the physical-network observer described in
 [connection recovery](h3-client-reliability.md#continuous-connect-ip-recovery).
 The observer distinguishes confirmed `AGENT_PHYSICAL_NETWORK_OFFLINE` from failed
 queries and older Agents' generic errors. This does not relax the Agent's startup,
 exact-egress, cleanup or automatic-recovery checks.
+
+When a verified physical network supports only one address family, a DIRECT
+request for the other family returns `AGENT_DIRECT_FAMILY_UNAVAILABLE`.
+The Engine rejects that request and keeps the current network generation
+and existing leases. Offline, unreadable and stale network observations
+still trigger their normal recovery paths. DNS selection still requires a
+route through the interface that owns the DNS server.
 
 The physical-network observer keeps a separate authenticated read-only pipe
 instead of creating one for every 500 ms sample. Complete offline/unavailable
@@ -368,13 +550,40 @@ failed or cancelled restart request remains visible and does not change the
 uninstall transaction result.
 
 The data-deletion option cannot be undone and does not affect other Windows
-users. Folder deletion retries briefly while an antivirus scanner or the search
+users. Both deferred user actions run through the installed helper with MSI
+impersonation enabled. The helper compares the MSI user SID with the actual
+process token before touching user state. Windows can supply another
+administrator's primary token after a credential prompt. In this case the
+confirmed interactive client performs the user action in its original session.
+The deferred program never selects another user's directory or registry hive.
+
+The staged client makes a fresh transaction ID and separate one-use events
+for each permitted operation. The deletion channel exists only after explicit
+opt-in. The deferred helper verifies the kernel owner of the session-local
+events against the MSI user SID. The client checks the live MSI stage, the
+cancellation state and the registered product before running a signed sibling.
+The events carry no paths, credentials or commands. Missing acknowledgement
+fails the checked deletion action. Closing the transaction retires the events
+before registration cleanup. Direct MSI invocations without a matching user
+token or interactive client cannot delete another user's data.
+
+Both paths resolve the registered installation, lock and check the sibling
+signer, and wait for that program to finish.
+Opted-in deletion uses the token's local and roaming known folders. No public
+MSI property supplies a filesystem target. The Engine retains its exact-path
+and credential namespace checks. Startup removal uses the runner's existing
+owned-command and shortcut checks.
+
+Folder deletion retries briefly while an antivirus scanner or the search
 indexer holds a file; a credential or folder that still cannot be deleted
 stops the uninstall as before. Leave it unchecked to keep local data for a later reinstall. The
 registered `QuietUninstallString` uses a hidden system PowerShell host to stage
 and verify the helper, then runs its temporary copy with `--quiet`. It keeps
 user data and waits for both Windows Installer and hidden Burn cleanup before
-returning the final failure or reboot-required exit code. Use this registered
+returning the final failure or reboot-required exit code. Interactive and
+quiet copies require a fresh staging directory. The worker resolves both
+the image and the temporary root to account for DOS short names and rejects
+redirected copies and nested staging directories. Use this registered
 command for automation, not `usque-uninstall.exe --quiet` in the install folder.
 Because Windows Installer and Burn retain separate per-machine trust
 boundaries, Windows may request administrator approval for each phase.
@@ -393,6 +602,19 @@ interface explains this if Repair is selected, and command-line maintenance is
 rejected before `StopServices`. Use the supported
 major-upgrade path, or uninstall and reinstall while leaving the data-deletion
 checkbox off.
+
+If Windows Settings started the interactive helper under another administrator's
+credentials, it asks the current desktop's Explorer to open the verified
+installed helper for that desktop user. Only a new confirmation is requested.
+No removal choice, target, path argument or credentials cross the handoff.
+A second identity mismatch stops the operation. MSI and Burn still request
+their own Windows approvals.
+
+The interactive helper pins the process handles from a Restart Manager
+files-in-use prompt. After the user accepts automatic closure, if MSI reports
+1611 it waits once for up to 15 seconds for those exact processes to exit.
+Only confirmed closure allows the operation to continue. An unverified
+holder is reported as a file-in-use failure, distinct from a UAC refusal.
 
 During uninstall the helper answers Windows Installer prompts itself. A
 service that cannot be stopped (error 1921) is retried three times and then

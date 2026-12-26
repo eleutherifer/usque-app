@@ -115,6 +115,7 @@ type H3QuicConnection = quiche::Connection<H3BufferFactory>;
 
 /// An established Cloudflare CONNECT-IP stream over HTTP/3 and QUIC.
 pub struct H3Tunnel {
+    relay: Option<Arc<crate::exit_region::Relay>>,
     send: H3SendHalf,
     receive: H3ReceiveHalf,
     driver: H3Driver,
@@ -125,6 +126,14 @@ pub struct H3Tunnel {
 }
 
 impl H3Tunnel {
+    pub(crate) fn driver_cancellation(&self) -> CancellationToken {
+        self.driver.cancellation.clone()
+    }
+
+    pub(crate) fn region_switched(&self) -> bool {
+        self.relay.as_ref().is_some_and(|relay| relay.switched())
+    }
+
     pub(crate) fn packet_budget(
         &self,
     ) -> watch::Receiver<Option<crate::tcp_packet_budget::H3PacketBudget>> {
@@ -207,6 +216,14 @@ impl H3SendHalf {
         batch: PacketBatch,
     ) -> Pin<Box<dyn Future<Output = Result<PacketBatchResult, TransportError>> + Send + 'static>>
     {
+        self.start_checked_batch(batch, |_| true)
+    }
+
+    pub(crate) fn start_checked_batch(
+        &self,
+        mut batch: PacketBatch,
+        admit: impl FnOnce(&mut PacketBatch) -> bool + Send + 'static,
+    ) -> crate::tunnel::BatchSendFuture {
         let sender = self.sender.clone();
         Box::pin(async move {
             if batch.is_empty() {
@@ -215,12 +232,15 @@ impl H3SendHalf {
             for packet in batch.iter() {
                 validate_ip_packet(packet)?;
             }
-            let (completion_tx, completion_rx) = oneshot::channel();
             let sender = sender.ok_or(TransportError::TunnelClosed)?;
             let permit = sender
                 .reserve()
                 .await
                 .map_err(|_| TransportError::TunnelClosed)?;
+            if !admit(&mut batch) {
+                return Ok(PacketBatchResult::default());
+            }
+            let (completion_tx, completion_rx) = oneshot::channel();
             permit.send(OutgoingBatch {
                 batch,
                 result: PacketBatchResult::default(),
@@ -344,17 +364,36 @@ async fn prepare_udp_for_generation(
     expected_generation: u64,
     protector: &dyn SocketProtector,
 ) -> Result<PreparedPathSocket, SocketPrepareError> {
+    prepare_path_socket(target, expected_generation, protector, None).await
+}
+
+async fn prepare_path_socket(
+    target: SocketAddr,
+    expected_generation: u64,
+    protector: &dyn SocketProtector,
+    rebind: Option<SocketAddr>,
+) -> Result<PreparedPathSocket, SocketPrepareError> {
     if protector.network_generation().unwrap_or_default() != expected_generation {
         return Err(SocketPrepareError::StaleGeneration);
     }
-    let (std_socket, egress_lease) = protector
-        .prepare_udp(
-            target,
-            crate::socket::PhysicalSocketPurpose::Masque,
-            expected_generation,
-        )
-        .await
-        .map_err(SocketPrepareError::from)?;
+    let purpose = crate::socket::PhysicalSocketPurpose::Masque;
+    let (std_socket, egress_lease) = match rebind {
+        Some(local) if protector.supports_masque_udp_rebind() => {
+            crate::socket::prepare_bound_udp(protector, local, target, purpose, expected_generation)
+                .await
+        }
+        Some(_) => {
+            return Err(SocketPrepareError::Protection(
+                "UDP rebind unavailable".into(),
+            ));
+        }
+        None => {
+            protector
+                .prepare_udp(target, purpose, expected_generation)
+                .await
+        }
+    }
+    .map_err(SocketPrepareError::from)?;
     crate::udp_options::configure_quic_socket(&std_socket)?;
     if protector.network_generation().unwrap_or_default() != expected_generation
         || egress_lease.generation() != Some(expected_generation)
@@ -619,7 +658,16 @@ async fn connect_h3_application(
     let (control_tx, control_rx) = watch::channel(PeerNetworkState::default());
     let (startup_tx, startup_rx) = oneshot::channel();
     let (budget_tx, packet_budget) = watch::channel(None);
-    let active_path = PathSocket::spawn(
+    // Keep the real protected socket, lease, local address and peer for the
+    // QUIC path. Only the handshake's datagram transport is temporary.
+    let relay = match identity.region.as_deref() {
+        Some(crate::exit_region::RegionRoute::Relay(helper)) if l4.is_none() => {
+            Some(Box::pin(helper.open(endpoint, &cancellation)).await?)
+        }
+        Some(_) => return Err(crate::exit_region::RegionError::MissingHelper.into()),
+        None => None,
+    };
+    let active_path = PathSocket::spawn_with_relay(
         PathId::new(0),
         prepared.local_addr,
         prepared.peer_addr,
@@ -629,6 +677,7 @@ async fn connect_h3_application(
         prepared.egress_lease,
         quality.clone(),
         UdpReceivePool::default(),
+        relay.clone(),
     )?;
     let path_sockets = PathSocketSet::with_active(active_path)
         .map_err(|error| TransportError::Http3(error.to_string()))?;
@@ -644,6 +693,7 @@ async fn connect_h3_application(
         control_tx,
         budget_tx,
         startup_tx,
+        pin_state.clone(),
         attempt.cloned(),
         quality,
         datagram_queue,
@@ -652,6 +702,7 @@ async fn connect_h3_application(
         family_ceiling,
         PmtuPathKey::new(local_address, endpoint),
         l4,
+        relay.clone(),
         actor_cancellation.clone(),
     )));
 
@@ -665,6 +716,7 @@ async fn connect_h3_application(
     };
     match startup {
         Ok(Ok(())) => Ok(H3Tunnel {
+            relay,
             send: H3SendHalf {
                 sender: Some(outgoing_tx),
             },
@@ -728,6 +780,7 @@ fn quic_config_with_features(
         &mut tls,
         identity.tls_fingerprint,
         crate::tls_fingerprint::Carrier::H3,
+        pin_state.clone(),
         #[cfg(test)]
         identity.fingerprint_probe.clone(),
     )?;
@@ -867,6 +920,7 @@ async fn run_h3_actor(
     control_tx: watch::Sender<PeerNetworkState>,
     budget_tx: watch::Sender<Option<crate::tcp_packet_budget::H3PacketBudget>>,
     startup_tx: oneshot::Sender<()>,
+    handshake: Arc<PinState>,
     attempt: Option<ConnectionAttemptTelemetry>,
     quality: NetworkQualityTelemetry,
     datagram_queue: Arc<QueueMetrics>,
@@ -875,6 +929,7 @@ async fn run_h3_actor(
     family_ceiling: usize,
     initial_path: PmtuPathKey,
     l4: Option<crate::l4::L4Actor>,
+    region_relay: Option<Arc<crate::exit_region::Relay>>,
     cancellation: CancellationToken,
 ) -> Result<(), TransportError> {
     let mut startup_tx = Some(startup_tx);
@@ -895,6 +950,7 @@ async fn run_h3_actor(
         control_tx,
         budget_tx,
         &mut startup_tx,
+        &handshake,
         attempt.as_ref(),
         &quality,
         &datagram_queue,
@@ -903,6 +959,7 @@ async fn run_h3_actor(
         family_ceiling,
         initial_path,
         l4,
+        region_relay,
         cancellation,
     )
     .await;
@@ -925,6 +982,7 @@ async fn drive_h3_actor(
     control_tx: watch::Sender<PeerNetworkState>,
     budget_tx: watch::Sender<Option<crate::tcp_packet_budget::H3PacketBudget>>,
     startup_tx: &mut Option<oneshot::Sender<()>>,
+    handshake: &PinState,
     attempt: Option<&ConnectionAttemptTelemetry>,
     quality: &NetworkQualityTelemetry,
     datagram_queue: &Arc<QueueMetrics>,
@@ -933,6 +991,7 @@ async fn drive_h3_actor(
     family_ceiling: usize,
     initial_path: PmtuPathKey,
     mut l4: Option<crate::l4::L4Actor>,
+    mut region_relay: Option<Arc<crate::exit_region::Relay>>,
     cancellation: CancellationToken,
 ) -> Result<(), TransportError> {
     let mut http3 = None;
@@ -956,6 +1015,11 @@ async fn drive_h3_actor(
         pmtu.set_reliable_stream_mode();
     }
     let migration_platform_supported = protector.network_generation().is_some();
+    let rebind = !is_l4
+        && quality.features().quic_migration
+        && migration_platform_supported
+        && protector.supports_masque_udp_rebind()
+        && !protector.requires_owned_sockets();
     let mut migration = MigrationActor::new(
         protector,
         quality.clone(),
@@ -964,6 +1028,7 @@ async fn drive_h3_actor(
             .active()
             .expect("H3 starts with an active socket")
             .network_generation,
+        rebind,
     );
     let mut migration_commands_open = true;
     let mut keepalive = interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
@@ -991,6 +1056,7 @@ async fn drive_h3_actor(
                 Err(mpsc::error::TryRecvError::Empty) => {}
             }
         }
+        let before = path_sockets.active().map(|path| path.path_id);
         migration
             .tick(MigrationDrive {
                 connection: &mut connection,
@@ -1003,13 +1069,40 @@ async fn drive_h3_actor(
                 io_cancel: &io_cancel,
             })
             .await?;
+        if rebind && before != path_sockets.active().map(|path| path.path_id) {
+            // The local tuple no longer identifies a change of route.
+            liveness = liveness::Liveness::default();
+        }
+        if ready && migration.awaiting_route(path_sockets) {
+            // Stop all old-path I/O during the gap between Android's network
+            // callbacks. The packet pump issues a command once a usable
+            // network settles, or tears down this driver on cancellation.
+            tokio::select! {
+                biased;
+                _ = io_cancel.cancelled() => return Err(TransportError::TunnelClosed),
+                _ = incoming_tx.closed() => return Err(TransportError::TunnelClosed),
+                command = migration_rx.recv() => {
+                    let command = command.ok_or(TransportError::TunnelClosed)?;
+                    migration.handle_command(command, &mut connection, path_sockets).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(MAX_IDLE_TIMEOUT_MS)) =>
+                    return Err(TransportError::UnderlyingNetworkChanged),
+            }
+            continue;
+        }
         if connection.is_established() {
+            let availability = maintain_connection_ids(&mut connection)?;
             quality.set_migration_availability_reason(migration_availability_reason(
-                maintain_connection_ids(&mut connection)?,
+                if rebind {
+                    CidAvailability::Ready
+                } else {
+                    availability
+                },
                 migration_platform_supported && quality.features().quic_migration,
             ));
         }
         if connection.is_established() && http3.is_none() {
+            handshake.verify_handshake(attempt)?;
             if let Some(attempt) = attempt {
                 attempt.record(
                     ConnectionEventType::QuicReady,
@@ -1098,6 +1191,13 @@ async fn drive_h3_actor(
                     }
                 }
 
+                // The helper only has to carry the handshake. Measure path
+                // capacity on the protected local socket that will actually
+                // carry CONNECT-IP, before declaring any candidate ready.
+                if response_accepted && let Some(relay) = region_relay.take() {
+                    relay.switch_to_local(&io_cancel).await?;
+                }
+
                 // A successful CONNECT is not a usable IPv6 link until an
                 // acknowledged QUIC packet size can carry its minimum packet.
                 // In particular, do not let a fast, undersized candidate win
@@ -1180,7 +1280,14 @@ async fn drive_h3_actor(
                 &mut wire_datagrams,
                 &mut free_wire_buffers,
                 send_quantum,
-                family_ceiling,
+                // quiche only emits a PMTU probe when the output buffer
+                // fits the probe. Keep discovery pending on a temporary
+                // (possibly nested WireGuard) path, even after TLS finishes.
+                if region_relay.is_some() {
+                    quiche::MIN_CLIENT_INITIAL_LEN
+                } else {
+                    family_ceiling
+                },
                 wire_queue,
                 quality,
                 active,
@@ -1245,6 +1352,9 @@ async fn drive_h3_actor(
                     }
                     PathReceiveEvent::Failed { path_id, error }
                         if path_sockets.contains(path_id) => {
+                        if ready && migration.wait_for_route_change(path_sockets, error.kind(), &io_cancel).await? {
+                            continue;
+                        }
                         if !migration.handle_receive_failure(path_id, path_sockets).await {
                             return Err(error.into());
                         }
@@ -1294,6 +1404,11 @@ async fn drive_h3_actor(
                 quality,
                 &io_cancel,
             ), if wire_is_due && wire_fits_quantum && pmtu_suppressed_until.is_none() => {
+                if ready && let Err(TransportError::Io(error)) = &sent
+                    && migration.wait_for_route_change(path_sockets, error.kind(), &io_cancel).await?
+                {
+                    continue;
+                }
                 if let WireSendOutcome::MessageTooLarge { payload_len, from, to } = sent? {
                     let probe_only = is_discovery_probe_rejection(&connection, payload_len, quality)
                         && connection.on_pmtu_probe_send_error(from, to, payload_len);
@@ -1693,12 +1808,14 @@ fn flush_incoming_batch(
     if incoming_batch.is_empty() {
         return Ok(true);
     }
-    match incoming_tx.try_send(std::mem::take(incoming_batch)) {
-        Ok(()) => Ok(true),
-        Err(TrySendError::Full(batch)) => {
-            *incoming_batch = batch;
-            Ok(false)
+    // A full channel can be retried for every wire packet in a burst. Only
+    // allocate a replacement batch once we own a slot to deliver this one.
+    match incoming_tx.try_reserve() {
+        Ok(permit) => {
+            permit.send(std::mem::take(incoming_batch));
+            Ok(true)
         }
+        Err(TrySendError::Full(())) => Ok(false),
         Err(TrySendError::Closed(_)) => Err(TransportError::TunnelClosed),
     }
 }
@@ -2685,7 +2802,7 @@ pub(crate) mod tests {
         server_addr: SocketAddr,
         configure: impl FnOnce(&mut quiche::Config, &mut quiche::Config),
     ) -> (H3QuicConnection, H3QuicConnection, SocketAddr, SocketAddr) {
-        test_quic_pair_with_server_config(
+        let (client, server, _, _, _) = test_quic_pair_with_server_config(
             client_addr,
             server_addr,
             |identity| {
@@ -2694,7 +2811,8 @@ pub(crate) mod tests {
                     .0
             },
             configure,
-        )
+        );
+        (client, server, client_addr, server_addr)
     }
 
     pub(super) fn test_quic_pair_with_server_config(
@@ -2702,7 +2820,13 @@ pub(crate) mod tests {
         server_addr: SocketAddr,
         server_config: impl FnOnce(&MasqueTlsIdentity) -> quiche::Config,
         configure: impl FnOnce(&mut quiche::Config, &mut quiche::Config),
-    ) -> (H3QuicConnection, H3QuicConnection, SocketAddr, SocketAddr) {
+    ) -> (
+        H3QuicConnection,
+        H3QuicConnection,
+        SocketAddr,
+        SocketAddr,
+        Arc<PinState>,
+    ) {
         let client_key = MasqueKeyPair::generate();
         let server_key = MasqueKeyPair::generate();
         let client_identity = MasqueTlsIdentity::new(
@@ -2719,7 +2843,7 @@ pub(crate) mod tests {
             "2606:4700:110:8f13::3".parse().unwrap(),
         )
         .unwrap();
-        let (mut client_config, _) =
+        let (mut client_config, pin) =
             quic_config(&client_identity, crate::pmtu::IPV4_MAX_UDP_PAYLOAD).unwrap();
         let mut server_config = server_config(&server_identity);
         configure(&mut client_config, &mut server_config);
@@ -2741,7 +2865,7 @@ pub(crate) mod tests {
             &mut server_config,
         )
         .unwrap();
-        (client, server, client_addr, server_addr)
+        (client, server, client_addr, server_addr, pin)
     }
 
     fn transfer_test_flight(
@@ -3232,7 +3356,16 @@ pub(crate) mod tests {
 
     #[test]
     fn actor_completes_handshake_with_every_algorithm_and_family_ceiling() {
-        for algorithm in usque_core::CongestionControlAlgorithm::ALL {
+        use usque_core::CongestionControlAlgorithm;
+
+        // Also exercise BBRv2's single-packet budget with a WAN first RTT.
+        // quiche 0.30.2 applies the startup gain on the first ACK. At 400 ms,
+        // even 10 * 1472 bytes * 2.773 / 0.4 s is below its 1.2 Mbit/s threshold.
+        let cases = CongestionControlAlgorithm::ALL
+            .into_iter()
+            .map(|algorithm| (algorithm, Duration::ZERO))
+            .chain([(CongestionControlAlgorithm::Bbr, Duration::from_millis(400))]);
+        for (algorithm, first_rtt) in cases {
             for (from, to, ceiling) in [
                 (
                     "127.0.0.1:12340",
@@ -3302,10 +3435,8 @@ pub(crate) mod tests {
                         packet.queue_entry.complete();
                         recycle_wire_buffer(&mut free, packet.bytes, &quality);
                     }
-                    if flight == 0 {
-                        // Model a WAN RTT. A near-zero in-memory RTT inflates
-                        // BBRv2's send quantum and hides the one-packet case.
-                        std::thread::sleep(Duration::from_millis(200));
+                    if flight == 0 && !first_rtt.is_zero() {
+                        std::thread::sleep(first_rtt);
                     }
                     transfer_test_flight(&mut server, &mut client, None, None).unwrap();
                 }
@@ -3314,8 +3445,8 @@ pub(crate) mod tests {
                     "{} with ceiling {ceiling} stalled at quantum {minimum_quantum}",
                     algorithm.as_str()
                 );
-                if algorithm == usque_core::CongestionControlAlgorithm::Bbr {
-                    assert!(minimum_quantum < ceiling);
+                if !first_rtt.is_zero() {
+                    assert_eq!(minimum_quantum, quiche::MIN_CLIENT_INITIAL_LEN);
                 }
                 assert_eq!(server.dgram_recv_buf().unwrap().as_ref(), b"probe");
             }
@@ -3482,6 +3613,31 @@ pub(crate) mod tests {
         assert_eq!(wire_queue.snapshot(Instant::now()).current_items, 0);
     }
 
+    #[test]
+    fn blocked_incoming_batch_survives_retries_and_receiver_close() {
+        let (tx, rx) = mpsc::channel(1);
+        let permit = tx.try_reserve().unwrap();
+        let mut batch = PacketBatch::new();
+        for sequence in 0..MAX_PACKET_BATCH_PACKETS {
+            batch.push_back(Bytes::from(vec![sequence as u8])).unwrap();
+        }
+        let first = batch.front().unwrap().as_ptr();
+        for _ in 0..UDP_ACTOR_DRAIN_LIMIT {
+            assert!(!flush_incoming_batch(&tx, &mut batch).unwrap());
+            assert_eq!(batch.front().unwrap().as_ptr(), first);
+        }
+        drop(permit);
+        drop(rx);
+        assert!(matches!(
+            flush_incoming_batch(&tx, &mut batch),
+            Err(TransportError::TunnelClosed)
+        ));
+        assert_eq!(batch.len(), MAX_PACKET_BATCH_PACKETS);
+        for (sequence, packet) in batch.iter().enumerate() {
+            assert_eq!(packet.as_ref(), &[sequence as u8]);
+        }
+    }
+
     #[tokio::test]
     async fn inbound_batch_is_retained_until_channel_capacity_returns() {
         let (incoming_tx, mut incoming_rx) = mpsc::channel(1);
@@ -3499,10 +3655,15 @@ pub(crate) mod tests {
 
         assert!(flush_incoming_batch(&incoming_tx, &mut pending).unwrap());
         assert!(pending.is_empty());
+        assert!(flush_incoming_batch(&incoming_tx, &mut pending).unwrap());
         assert_eq!(
             incoming_rx.recv().await.unwrap().pop_front().unwrap(),
             Bytes::from_static(b"pending")
         );
+        assert!(matches!(
+            incoming_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
